@@ -87,6 +87,10 @@ service that is responsible for managing the mapping. That minimizes the number 
 
 Read more about [cluster config files](/docs/cluster-config.md).
 
+Time-driven work that cores cannot do themselves (garbage collection, schedule ticks) runs in
+[shard workers](/docs/shard-workers.md): one worker per shard, on the shard's Raft leader, for exactly as long as it
+leads.
+
 ## Examples
 
 The most complete examples of how to build applications with Monstera framework are Everblack services themselves:

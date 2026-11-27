@@ -15,6 +15,7 @@ sections:
     pages:
       - core-implementation.md
       - rpc-code-generation.md
+      - shard-workers.md
       - snapshot-and-restore.md
       - logging.md
       - testing.md

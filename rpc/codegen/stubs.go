@@ -352,6 +352,7 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 			g.Id("id").String()
 			g.Id("lowerBound").Qual(clusterPkg, "ShardKey")
 			g.Id("upperBound").Qual(clusterPkg, "ShardKey")
+			g.Id("workers").Index().Id(core.Name + "WorkerRegistration")
 		})
 		f.Line()
 	}
@@ -361,6 +362,8 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 	f.Type().Id(applicationCoresFactoryType).StructFunc(func(g *Group) {
 		for _, core := range cores {
 			g.Id(core.Name+"CoreFactoryFunc").Func().Params(Id("shardId").String(), Id("lowerBound").Qual(clusterPkg, "ShardKey"), Id("upperBound").Qual(clusterPkg, "ShardKey")).Qual(cfg.GoCode.OutputPackage, core.Name+"CoreApi")
+			g.Comment("Workers of " + core.Name + ", started by the stub's Start for every shard.")
+			g.Id(core.Name + "Workers").Index().Id(core.Name + "WorkerRegistration")
 		}
 	})
 
@@ -372,6 +375,8 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 			g.Id(firstCharToLower(core.Name) + "Cores").Index().Op("*").Id(adapterTypeName(core.Name))
 		}
 		g.Id("logger").Op("*").Qual("log/slog", "Logger")
+		g.Id("workersMu").Qual("sync", "Mutex")
+		g.Id("workers").Op("*").Qual(monsteraPkg, "StandaloneWorkers")
 	})
 	apiName := stub.Name + "ClientApi"
 	f.Var().Id("_").Qual(cfg.GoCode.OutputPackage, apiName).Op("=").Op("&").Id(stubType).Values()
@@ -613,6 +618,77 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 	})
 	f.Line()
 
+	// func Start() / Stop(): host the shard workers registered in the factory.
+	f.Comment("Start starts the shard workers registered in the cores factory, one instance per")
+	f.Comment("shard. Every shard is always led and ACTIVE here, so a worker runs from Start until")
+	f.Comment("Stop, restarted with backoff if it fails. Its updates are serialized with every")
+	f.Comment("other write to the shard. Calling Start again is a no-op.")
+	f.Func().Params(stubReceiver).Id("Start").Params().BlockFunc(func(g *Group) {
+		g.Id("s").Dot("workersMu").Dot("Lock").Call()
+		g.Defer().Id("s").Dot("workersMu").Dot("Unlock").Call()
+		g.If(Id("s").Dot("workers").Op("!=").Nil()).Block(Return())
+		g.Id("workers").Op(":=").Qual(monsteraPkg, "NewStandaloneWorkers").Call(Id("s").Dot("logger"))
+		g.Line()
+		for _, core := range cores {
+			adapterField := firstCharToLower(core.Name) + "Cores"
+			g.For(List(Id("_"), Id("adapter")).Op(":=").Range().Id("s").Dot(adapterField)).Block(
+				If(Len(Id("adapter").Dot("workers")).Op("==").Lit(0)).Block(Continue()),
+				Id("adapter").Op(":=").Id("adapter"),
+				Comment("The same adapter a clustered node uses builds the env and dispatches proposals."),
+				Id("coreAdapter").Op(":=").Id("New"+core.Name+"CoreAdapter").Call(
+					Id("adapter").Dot("id"), Id("adapter").Dot("id"), Id("adapter").Dot("id"),
+					Id("adapter").Dot("lowerBound"), Id("adapter").Dot("upperBound"), Id("adapter").Dot("core"),
+				),
+				Id("coreAdapter").Dot("workers").Op("=").Id("adapter").Dot("workers"),
+				Id("workers").Dot("Add").Call(Qual(monsteraPkg, "StandaloneShard").Values(Dict{
+					Id("Shard"): Op("&").Qual(clusterPkg, "Shard").Values(Dict{
+						Id("Id"):         Id("adapter").Dot("id"),
+						Id("LowerBound"): Uint32().Call(Id("adapter").Dot("lowerBound")),
+						Id("UpperBound"): Uint32().Call(Id("adapter").Dot("upperBound")),
+						Id("State"):      Qual(clusterPkg, "ShardState_SHARD_STATE_ACTIVE"),
+					}),
+					Id("Specs"): Id("coreAdapter").Dot("ShardWorkers").Call(),
+					Id("Propose"): Func().Params(
+						Id("ctx").Qual("context", "Context"),
+						Id("rpcRequest").Index().Byte(),
+						Id("key").Qual(clusterPkg, "ShardKey"),
+						Id("hasKey").Bool(),
+					).Params(Index().Byte(), Error()).Block(
+						Id("adapter").Dot("mu").Dot("Lock").Call(),
+						Defer().Id("adapter").Dot("mu").Dot("Unlock").Call(),
+						List(Id("resp"), Err()).Op(":=").Id("coreAdapter").Dot("Update").Call(Id("rpcRequest"), Id("s").Dot("logger")),
+						If(Err().Op("!=").Nil()).Block(Return(Nil(), Err())),
+						Return(Id("resp").Dot("Data"), Nil()),
+					),
+					Id("ReadLocal"): Func().Params(
+						Id("fn").Func().Params(Id("log").Op("*").Qual("log/slog", "Logger")).Error(),
+					).Error().Block(
+						Id("adapter").Dot("mu").Dot("RLock").Call(),
+						Defer().Id("adapter").Dot("mu").Dot("RUnlock").Call(),
+						Return(Id("fn").Call(Id("s").Dot("logger"))),
+					),
+				})),
+			)
+		}
+		g.Line()
+		g.Id("workers").Dot("Start").Call()
+		g.Id("s").Dot("workers").Op("=").Id("workers")
+	})
+	f.Line()
+
+	f.Comment("Stop stops the shard workers started by Start and waits for them (bounded).")
+	f.Comment("Calling Stop without Start, or twice, is a no-op.")
+	f.Func().Params(stubReceiver).Id("Stop").Params().Block(
+		Id("s").Dot("workersMu").Dot("Lock").Call(),
+		Id("workers").Op(":=").Id("s").Dot("workers"),
+		Id("s").Dot("workers").Op("=").Nil(),
+		Id("s").Dot("workersMu").Dot("Unlock").Call(),
+		If(Id("workers").Op("!=").Nil()).Block(
+			Id("workers").Dot("Stop").Call(),
+		),
+	)
+	f.Line()
+
 	// func New<Stub>()
 	f.Func().Id("New"+stubType).Params(
 		Id("shardsPerApp").Int(),
@@ -665,6 +741,7 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 					Id("id").Op(":").Id(shardIdVarName),
 					Id("lowerBound").Op(":").Id("lowerBound"),
 					Id("upperBound").Op(":").Id("upperBound"),
+					Id("workers").Op(":").Id("coresFactory").Dot(core.Name+"Workers"),
 				)
 				g.Line()
 			}

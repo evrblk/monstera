@@ -44,6 +44,19 @@ single-process version of the system. The same approach applies to Integration t
 injected into a client, and integration tests will test real client's logic interacting with real application core 
 without any mock.
 
+## Shard workers
+
+A [shard worker](/docs/shard-workers.md) is a function over a typed env, so it is tested like a core, without Raft
+and without mocks: its work is a sequence of reads and updates against a real core. Run one tick of the worker against
+the nonclustered stub (register the worker in the cores factory and call the stub's `Start()`, or drive the tick
+function yourself with a small hand-written `monstera.WorkerHost`) and assert on the core's state through its public
+API.
+
+Because a worker can briefly overlap with another one (a failover, or an external worker during a rollout), also test
+what the core's contract demands of every update a worker proposes: run a tick twice and check the state is the same,
+and run it alongside a second copy of itself. Time needs no mocking here either: a worker takes its time from the
+requests it sends, and `RunEvery`'s interval can be shortened in the test.
+
 ## Performance testing
 
 Updates are applied sequentially to a core. That means the whole throughput of a shard is limited by a single-thread 

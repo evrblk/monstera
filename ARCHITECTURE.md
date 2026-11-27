@@ -59,7 +59,16 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   sentinel value.
 - `replica.go` — `replica` wraps `raft.Raft` + `appCoreAdapter`; membership passthroughs
   (`AddVoter/RemoveServer/GetConfiguration/Bootstrap/LeadershipTransfer`). `coreMu` (RWMutex) guards
-  core `Read` (RLock) vs `Restore` (Lock); `Apply`/`Snapshot` run on raft's single FSM thread.
+  core `Read` (RLock) vs `Restore` and `Close` (Lock); `Apply`/`Snapshot` run on raft's single FSM thread.
+  `phase` (atomic `cluster.ShardState`) replaced the old `splitting` bool: `update(phase, …)` stamps
+  routing from the phase it is given, `Update` loads it once. `removed` is an atomic the worker gate
+  re-reads. `readLocal` = the worker read path (see Shard workers).
+- `worker.go`, `worker_standalone.go`, `replica_workers.go` — the thin root side of shard workers (see the
+  Shard workers section): the public contract (`ShardWorker`, `WorkerHost`, `ShardWorkerSpec`,
+  `ShardWorkerSource`, `RunEvery`; `StopCause` and the three errors are re-exports of
+  `internal/shardworker`), `StandaloneWorkers`/`StandaloneShard` (wrapper for generated code), and
+  `replicaWorkerBackend` (adapts a `replica` to `shardworker.Backend`). Everything else lives in
+  `internal/shardworker`.
 - `core.go` — `ApplicationCore` interface: `Read/Update([]byte)`, `Snapshot`, `Restore`, `Close`.
   `ApplicationCoreDescriptor{CoreFactoryFunc, CoreType}`; `CoreType` (InMemory | PersistedShared |
   PersistedExclusive, zero value rejected) derives restore-on-start and the split seeding mechanism.
@@ -71,12 +80,15 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   (`ShortenBounds`, `MarshalJSON`). `WriteConfigToFile` is **atomic** (temp+fsync+rename).
   `KeyspacePerApplication = 1<<32`.
 - `control/` — declarative reconfiguration sequences (see below): `sequence.go` (types + JSON
-  load/save), `planner.go` (`PlanAddNode`, `PlanMoveShard`), `fold.go` (re-derive per-step configs from
-  pinned base), `executor.go`, `gates.go`.
+  load/save), `planner.go` (`PlanAddNode`, `PlanMoveShard`, `PlanSplitShard`),
+  `fold.go` (re-derive per-step configs from pinned base), `executor.go`, `gates.go`.
 - `store/badger.go` — shared `BadgerStore` (one per node, all replicas). `BatchUpdate` = WriteBatch+Flush.
   `NewBadgerStore(DefaultOptions(dir).WithSyncWrites(bool))`.
 - `internal/raft/` — `raft.go` (Raft wrapper: Apply timeout, leader lookup (`GetRaftLeader`,
   `WaitForNewLeader`), `GetRaftStats() RaftStats` (term/log/commit/applied indexes, LastContact),
+  `leadership.go` (`CurrentTerm`, `LeadershipSignal`, `Barrier(ctx, …)` with its own bounded wait,
+  `Enqueue`/`PendingUpdate.Wait` = `Update` split into enqueue + wait; the Apply timeout bounds only
+  enqueueing, never the commit; exported sentinel errors so nobody imports hashicorp types),
   membership (`Bootstrap/AddVoter/RemoveServer/GetConfiguration`), snapshot install streaming via
   `snapshotSession` + `io.Pipe`), `store.go` (`HraftBadgerStore` implements hraft `LogStore`+`StableStore`
   over shared store, keyed by `[]byte(replicaId)` prefix; caches first/last index), `transport.go`
@@ -85,6 +97,13 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   **Fully encapsulates `hashicorp/raft`:** nothing outside this package imports it. Cross-boundary types
   are monstera-owned (`RaftServer`, `SnapshotMetadata`, `RaftStats`, `RaftState`, `AppCore`/
   `AppCoreSnapshot`), so swapping the Raft lib is contained here — keep it that way.
+- `internal/shardworker/` — the shard worker machinery, with no dependency on `Node`, `NodeConfig` or the
+  core adapter: `supervisor.go` (`Set`, `workerSupervisor`, `workerInstance`, `workerHost`/gate, `Backend`,
+  `Runtime`/`Config`, `PokeAll`/`StopAll`), `runevery.go` (`RunEvery`, clock, run info), `standalone.go`
+  (runner for deployments without Raft), `metrics.go`, `types.go` (`Worker`, `Host`, `Spec`, `StopCause`,
+  errors). It declares its own `Worker`/`Host` interfaces because it cannot import the root package; they
+  must keep the method sets of `ShardWorker`/`WorkerHost` (compile-time assertions in `worker.go`). Keep
+  new machinery here, not in the root.
 - `rpc/` — generic wire envelope `Request{MethodNumber,Data,Now}` / `Response{Data,Error}`,
   `Error`/`ErrorCode`, `ErrorToGRPC`. `rpc/api.go` has generic wrappers `ReadRequest[T]`,
   `ReadResponse[T]`, `UpdateRequest[T]`, `Update/ReadUnshardedRequest[T]`.
@@ -97,7 +116,9 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   `ClusterConfigConsumer` (optional data-plane capability), and DTOs: `ReadRequest` carries
   ApplicationName, ShardId, ShardKey+HasShardKey (`cluster.ShardKey`; on the wire an
   `optional fixed32`, presence = HasShardKey), Payload, Hops, AllowReadFromFollowers; `UpdateRequest`
-  the same minus AllowReadFromFollowers; neither carries ReplicaId. `ReplicaState{ReplicaId, RaftState, Stats}`.
+  the same minus AllowReadFromFollowers; neither carries ReplicaId. `ReplicaState{ReplicaId, RaftState, Stats,
+  Seeding, SeededIndex, Frozen, Workers[]}` (`WorkerState`: name, running, disabled, blocked, since, restarts,
+  consecutive failures, last error).
 - `transport/grpc/` — `dataplane.go`: `DataPlaneClient` (implements DataPlane + ClusterConfigConsumer;
   holds config under `configMu`, conn pool, per-node persistent bidi `raftMessageStream` with
   message-id→channel correlation; `SetClusterConfig` drops conns/streams of removed nodes). `admin.go`:
@@ -142,6 +163,67 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   config; splitting→inactive; activating→active; everything else forbidden; no new shard is born active);
   no replica node reassignment; no add+remove of replicas in the same transition; no removing a node that
   still has replicas.
+
+## Shard workers (internal/shardworker)
+
+Per-shard background work that runs **on the Raft leader, outside the FSM** (not replayed, may use
+clock/rand/I/O; changes state only by proposing updates). Registered with the core
+(`With<Core>ShardWorker`), found by the node through `ApplicationCore.(ShardWorkerSource)`; cores without
+workers cost nothing. Public docs: `docs/shard-workers.md`.
+
+- **One supervisor per (replica, worker name)**, level-triggered: every wake-up (leadership signal, config
+  apply poke, poll tick) recomputes `desired = node ready ∧ ¬removed ∧ ¬disabled ∧ phase==ACTIVE ∧
+  ¬frozen ∧ Leader ∧ term==startTerm` and converges. `Set.watchLeadership` is the single consumer of
+  hraft's one-slot `LeaderCh` (wake-up only, never truth) and fans out to supervisors.
+- **Start** = read `State()` then `CurrentTerm()`, `Barrier` (bounded by `WorkerBarrierTimeout`; hraft's
+  timeout bounds only enqueueing), read state/term again and require `Leader ∧ term unchanged`; that term
+  is `startTerm`. A re-election always bumps the term, so "lost and regained" is caught by the term even
+  though `State()` reads Leader both times. The factory runs on the supervisor goroutine (panic-contained).
+- **The gate is the only way a worker reaches Raft** (`workerHost.Propose`): take an in-flight slot
+  (before any lock), lock-free fast path (ctx/removed), then `gate.RLock` across the checks AND
+  the **enqueue only** (never the commit wait): instance closed, removed, `phase` loaded **once**
+  and passed to `replica.update` (so the check and the SHARD_WIDE routing stamp cannot disagree), frozen,
+  `State()==Leader ∧ CurrentTerm()==startTerm`. `halt()` = `cancel(cause)` then `gate.Lock()` + `closed`:
+  after it returns the instance can never start another `hraft.Apply`; only already-enqueued proposals
+  land (the splitter already handles those). `halt` can wait up to `WorkerEnqueueTimeout` for a proposer
+  stuck in hraft's unbuffered `applyCh`, which is why it never runs under `Node.mu`.
+- **Nothing waits for worker code under `Node.mu`**: `reconcileReplicasLocked` only does atomic stores
+  (`setPhase`, `markRemoved`) plus a non-blocking `Set.Shutdown` (context cancel);
+  the node pokes supervisors after unlocking. A phase change therefore takes effect inside the config apply
+  for new proposals; cancel/halt follow asynchronously on the supervisor goroutine.
+- **Stuck workers**: `Run` that ignores ctx past `WorkerStopTimeout` is abandoned (goroutine leaks, gate
+  closed); at most `MaxLeakedWorkers` abandoned instances per (replica, worker) before the worker cannot run
+  on that replica. Only the leader runs workers, so at the cap `awaitStartable` marks the worker `Blocked`
+  (visible in `WorkerState`) and `handOffLeadership` asks Raft (`Backend.LeadershipTransfer`) to move
+  leadership, in the background, at most once per `10 × StopTimeout`. Stall detection only for workers that ever reported progress (`RunEvery` does; ctx value
+  `workerRunInfo` carries progress/tick callbacks so `RunEvery` needs no host handle).
+- **Reads**: `ReadLocal(fn)` shares the client read path (`guardedRead`, core logger, flush, metrics). A
+  failure/panic in `fn` is fatal as for `Read`, returned as `ErrReplicaFatal` (the replica closes its Raft;
+  the worker is not restarted). `fn` must be a single core call: `appCoreAdapter.Close` sets the atomic
+  `closed` (later reads get `ErrWorkerHalted` without queuing) then takes `coreMu.Lock()`, waiting for
+  in-flight reads for at most `closeWait` (= `WorkerStopTimeout`), after which it closes the core under a
+  stuck read (what removal always did before). It must not run under `Node.mu`: `replica.beginClose`
+  (workers cancelled, Raft closed, worker reads refused: all quick) runs under the lock, and
+  `replica.finishClose` (the bounded wait + `core.Close`) runs in the background, tracked by `Node.closing`
+  that `Node.Stop` waits for.
+- **Stall model**: only work can hang, so `RunEvery` marks itself idle (`workerRunInfo.idle`) while waiting
+  for its next tick and is stall-checked only during a tick. Stopped-but-running instances are bystanders:
+  `workerSupervisor.current` gates their metric/status writes, and `metricsClosed` stops any late write from
+  recreating series deleted at supervisor exit. Factory panic/nil is the worker's own failure (backoff,
+  `restarts`, exit reason `panic`/`error`) and closes that instance's gate.
+- **Node**: `Node.workersReady` is an atomic (not `nodeState`, which needs `smu`, held by `Stop` while it
+  waits for workers). `Node.Stop`: after `stopSplitters`, before `trans.Close()`: shutdown every set, then
+  wait all against one shared deadline. `NodeConfig.Worker*`/`MaxLeakedWorkers`/`DisabledShardWorkers`
+  (`core/worker`, `core/*`, `*`; read at node start, reported as `WorkerState.Disabled`); stall timeout
+  0 = default, negative = off. There is deliberately no run-time or cluster-wide way to stop a worker.
+- **Single-node**: `StandaloneWorkers` runs workers for the nonclustered stub (always leader and ACTIVE),
+  serialized with updates through the shard adapter's lock; no supervisor, no gate.
+- Contract for authors: proposals must be idempotent or CAS (two instances overlap briefly during failover;
+  `Propose` returns "outcome unknown" when its ctx ends first); captured dependencies (injected clients)
+  are NOT fenced by the gate. Workers are stopped while a shard is SPLITTING/ACTIVATING/INACTIVE.
+- Tests: `internal/shardworker/*_test.go` (fake `Backend`, manual clock), `worker_core_test.go` (root:
+  replica/adapter side), `internal/integration_test/workers/` (3+1 node local cluster),
+  `split/workers_test.go`.
 
 ## Control plane: sequences (control/)
 
@@ -207,8 +289,11 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   method_number,sharded,allow_read_from_followers}`; `stubs[].{name,cores}`. Run
   `go tool github.com/evrblk/monstera/cmd/monstera code generate` in that dir. Generates:
   `api.go` (core+stub interfaces, per-method type aliases), `adapters.go` (dispatch by `method_number`;
-  declares per-core RPC Prometheus metrics + a `RegisterMetrics(prometheus.Registerer)`), `stubs.go`
-  (`<Stub>MonsteraStub` + `<Stub>NonclusteredStub`), `validation.go` (`<Core>ValidatingCore` — see below).
+  declares per-core RPC Prometheus metrics + a `RegisterMetrics(prometheus.Registerer)`; the adapter
+  constructor takes `...<Core>AdapterOption`), `stubs.go` (`<Stub>MonsteraStub` + `<Stub>NonclusteredStub`,
+  the latter with `Start()`/`Stop()` hosting workers), `validation.go` (`<Core>ValidatingCore` — see below),
+  `workers.go` (per core: `<Core>WorkerEnv{Shard,Reader,Updater,Logger}`, `<Core>ReaderApi`/`UpdaterApi`,
+  `With<Core>ShardWorker(name, factory)`, and the adapter's `ShardWorkers()` = `monstera.ShardWorkerSource`).
 - Per method `Foo`: needs `FooRequest`/`FooResponse` proto in `core_types_package`, each implementing
   `encoding.BinaryMarshaler`/`Unmarshaler`; every `*Request` implements `Validate() error`; sharded
   `*Request` also implements `ShardKey() cluster.ShardKey`. These (MarshalBinary + Validate + ShardKey)
@@ -236,6 +321,11 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   relevant); snapshot metrics funnel through `raft.RecordSnapshot` (ops: persist/restore/install).
   Node-level gauges: `monstera_node_ready` (1 iff READY) and `monstera_config_version_number` (applied
   config version — compare across nodes for rollout progress), labeled `{node}` only.
+- Worker metrics (`internal/shardworker/metrics.go`, labels `{node, application, shard, replica, worker}`):
+  `monstera_worker_{running,exits_total{reason},ticks_total{result},last_success_timestamp_seconds,
+  last_progress_timestamp_seconds,leaked_instances,start_duration_seconds,proposals_total{result},
+  stop_timeouts_total}`; `reason` values are the `StopCause` strings plus `error|panic|returned`. Gauges
+  are deleted when a supervisor exits; counters keep their series.
 - Created but **not auto-registered** (plain `prometheus.New*`, not `promauto`), so the caller controls
   the registry. Call `monstera.RegisterMetrics(registerer)` once at startup (pulls in Raft-layer vecs
   via `raft.Collectors()`). Generated code adds its own `RegisterMetrics(registerer)` for the per-core
@@ -247,7 +337,11 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 
 - `Node.mu` RWMutex → replicas + clusterConfig. `Node.smu` Mutex → nodeState. Reconciler goroutine
   lifecycle via `reconcilerCancel`/`reconcilerDone`.
-- `appCoreAdapter.coreMu` RWMutex → core Read vs Restore.
+- `appCoreAdapter.coreMu` RWMutex → core Read/`readLocal` (RLock) vs Restore and Close (Lock).
+- Workers: `workerInstance.gate` RWMutex (proposers shared across check+enqueue, `halt` exclusive);
+  `workerSupervisor.mu` (status, leaked count; the leaked gauge is published under it); per-instance `mu`
+  (exited/abandoned handshake); `replica.phase/removed` atomics (lock-free under `Node.mu`);
+  `Node.workersReady` atomic. Lock order: never take the gate or wait for worker code under `Node.mu`.
 - `HraftBadgerStore.mu` → first/last index cache (committed only after `BatchUpdate` success).
 - `Client.mu` → replicaStates + clusterConfig (refreshed by provider watch + `ListReplicaStates` loop).
 - `DataPlaneClient`: `configMu` → clusterConfig; `streamsMu` → per-node raft streams;
@@ -272,6 +366,13 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   (primary-entity stream, table-API restore rebuilding indexes) — split-ready. Remaining:
   staggered post-activation child snapshots + `children_snapshotted` gate (before moving split
   children), inactive-parent cleanup (design phase 7).
+- Shard workers: split abort (SPLITTING → ACTIVE) is not a legal transition yet (`ValidateTransition`);
+  the supervisor would resume the parent's worker on the same level-triggered path. An idle parent after a
+  split is declared never reports its children as seeded (`SeededIndex` only advances as parent entries
+  are copied, and the executor's `children_seeded` gate compares it to the parent's commit index), so a
+  split of a shard with no writes stalls at that gate. Injected (captured) clients are not fenced.
+  A core panic inside a worker-proposed update in single-node mode is recovered by the worker runner
+  (restart) instead of crashing the process as a client update would.
 - gRPC conns are insecure, no dial options/TLS yet. Raft bidi stream is one per node pair
   (potential head-of-line blocking across replicas).
 

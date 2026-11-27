@@ -77,9 +77,56 @@ func decodeReplicaStates(resp *monsterapb.ListReplicaStatesResponse) ([]*transpo
 			Seeding:     r.Seeding,
 			SeededIndex: r.SeededIndex,
 			Frozen:      r.Frozen,
+			Workers:     decodeWorkerStates(r.Workers),
 		}
 	}
 	return states, nil
+}
+
+func decodeWorkerStates(in []*monsterapb.WorkerState) []transport.WorkerState {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]transport.WorkerState, len(in))
+	for i, w := range in {
+		out[i] = transport.WorkerState{
+			Name:                w.Name,
+			Running:             w.Running,
+			Disabled:            w.Disabled,
+			Restarts:            int(w.Restarts),
+			ConsecutiveFailures: int(w.ConsecutiveFailures),
+			LastError:           w.LastError,
+			Blocked:             w.Blocked,
+			LeakedInstances:     int(w.LeakedInstances),
+		}
+		if w.SinceUnixNanos != 0 {
+			out[i].Since = time.Unix(0, w.SinceUnixNanos)
+		}
+	}
+	return out
+}
+
+func encodeWorkerStates(in []transport.WorkerState) []*monsterapb.WorkerState {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]*monsterapb.WorkerState, len(in))
+	for i, w := range in {
+		out[i] = &monsterapb.WorkerState{
+			Name:                w.Name,
+			Running:             w.Running,
+			Disabled:            w.Disabled,
+			Restarts:            int32(w.Restarts),
+			ConsecutiveFailures: int32(w.ConsecutiveFailures),
+			LastError:           w.LastError,
+			Blocked:             w.Blocked,
+			LeakedInstances:     int32(w.LeakedInstances),
+		}
+		if !w.Since.IsZero() {
+			out[i].SinceUnixNanos = w.Since.UnixNano()
+		}
+	}
+	return out
 }
 
 // encodeReplicaStates renders the transport-level replica states onto the wire.
@@ -105,6 +152,7 @@ func encodeReplicaStates(states []*transport.ReplicaState) []*monsterapb.Replica
 			Seeding:     s.Seeding,
 			SeededIndex: s.SeededIndex,
 			Frozen:      s.Frozen,
+			Workers:     encodeWorkerStates(s.Workers),
 		}
 	}
 	return out

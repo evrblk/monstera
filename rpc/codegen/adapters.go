@@ -104,6 +104,8 @@ func generateAdapter(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 		Id("shardUpperBound").Qual(clusterPkg, "ShardKey"),
 		Line(),
 		Id(coreVarName).Qual(cfg.GoCode.OutputPackage, apiName),
+		Line(),
+		Id("workers").Index().Id(core.Name+"WorkerRegistration"),
 	)
 
 	// ApplicationCore interface var
@@ -119,17 +121,22 @@ func generateAdapter(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 		Id("shardLowerBound").Qual(clusterPkg, "ShardKey"),
 		Id("shardUpperBound").Qual(clusterPkg, "ShardKey"),
 		Id(coreVarName).Qual(cfg.GoCode.OutputPackage, apiName),
+		Id("opts").Op("...").Id(core.Name+"AdapterOption"),
 	).Params(
 		Op("*").Id(adapterName),
 	).Block(
-		Return(Op("&").Id(adapterName).Values(Dict{
+		Id("a").Op(":=").Op("&").Id(adapterName).Values(Dict{
 			Id("nodeId"):          Id("nodeId"),
 			Id("shardId"):         Id("shardId"),
 			Id("replicaId"):       Id("replicaId"),
 			Id("shardLowerBound"): Id("shardLowerBound"),
 			Id("shardUpperBound"): Id("shardUpperBound"),
 			Id(coreVarName):       Id(coreVarName),
-		})),
+		}),
+		For(List(Id("_"), Id("opt")).Op(":=").Range().Id("opts")).Block(
+			Id("opt").Call(Id("a")),
+		),
+		Return(Id("a")),
 	)
 	f.Line()
 

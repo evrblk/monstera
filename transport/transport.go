@@ -188,6 +188,46 @@ type ReplicaState struct {
 	// shard no longer accepts reads or updates and re-routes them to its
 	// children.
 	Frozen bool
+
+	// Workers is the observed state of the shard workers of this replica's core,
+	// empty for a core without workers.
+	Workers []WorkerState
+}
+
+// WorkerState is the observed state of one shard worker on one replica.
+type WorkerState struct {
+	// Name is the worker's name within its core.
+	Name string
+
+	// Running is true while the worker's Run is executing, which happens only on
+	// the shard's leader replica.
+	Running bool
+
+	// Disabled is true while this node is configured not to run the worker
+	// (NodeConfig.DisabledShardWorkers): it never runs here.
+	Disabled bool
+
+	// Since is when Running last changed.
+	Since time.Time
+
+	// Restarts counts how often the worker was restarted after failing.
+	Restarts int
+
+	// ConsecutiveFailures counts the worker's failed ticks since its last
+	// successful one.
+	ConsecutiveFailures int
+
+	// LastError is the last error the worker reported, or empty.
+	LastError string
+
+	// Blocked is true while the worker should run on this replica but is held
+	// back because too many abandoned instances of it (see LeakedInstances) are
+	// still alive. The replica then hands its leadership to another one.
+	Blocked bool
+
+	// LeakedInstances counts instances of the worker that ignored cancellation,
+	// were abandoned, and have not returned yet.
+	LeakedInstances int
 }
 
 // RaftStats is a transport-level snapshot of a replica's Raft progress. It is

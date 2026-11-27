@@ -56,8 +56,26 @@ func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 		MetricsSampleInterval:       5,
 		SnapshotSessionTimeout:      6,
 		CoreLogPolicy:               CoreLogPolicy{MinLevel: slog.LevelWarn, LeaderOnly: true, IncludeReplay: true},
+		WorkerPollInterval:          7,
+		WorkerStopTimeout:           8,
+		WorkerStallTimeout:          9,
+		WorkerBarrierTimeout:        10,
+		WorkerEnqueueTimeout:        11,
+		WorkerMaxInflightProposals:  12,
+		MaxLeakedWorkers:            13,
+		WorkerRestartBackoffMin:     14,
+		WorkerRestartBackoffMax:     15,
+		DisabledShardWorkers:        []string{"Core/gc"},
 	}
 	require.Equal(t, cfg, cfg.withDefaults())
 
 	require.False(t, NodeConfig{}.withDefaults().UseInMemoryRaftStore)
+}
+
+// TestNodeConfigWorkerStallTimeout pins the one worker knob whose zero and
+// negative values mean different things: zero is "use the default", negative
+// is "stall detection off".
+func TestNodeConfigWorkerStallTimeout(t *testing.T) {
+	require.EqualValues(t, defaultWorkerStallTimeout, NodeConfig{}.withDefaults().WorkerStallTimeout)
+	require.Negative(t, NodeConfig{WorkerStallTimeout: -1}.withDefaults().WorkerStallTimeout)
 }

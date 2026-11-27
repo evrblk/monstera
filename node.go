@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/evrblk/monstera/cluster"
 	"github.com/evrblk/monstera/internal/raft"
+	"github.com/evrblk/monstera/internal/shardworker"
 	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport"
 )
@@ -40,7 +42,7 @@ var (
 	// split cutoff. Node-side re-routing matches on this message string when
 	// the error comes back over the transport from a forwarded request, so
 	// keep the two in sync.
-	errShardFrozen = errors.New("shard is frozen by a split cutoff")
+	errShardFrozen = shardworker.ErrShardFrozen
 )
 
 // Node is a single Monstera server process. It hosts the shard replicas assigned
@@ -109,6 +111,17 @@ type Node struct {
 	coreLogDest  slog.Handler
 	coreLogQueue *coreLogQueue
 
+	// workersReady is true while the node serves; shard workers run only then. It
+	// is an atomic, not derived from nodeState, because supervisors read it while
+	// Stop (which holds smu) waits for them.
+	workersReady atomic.Bool
+	// workerRt is the environment handed to every replica's worker supervisors.
+	workerRt *shardworker.Runtime
+
+	// closing counts the cores that are being closed in the background after their
+	// replica was removed or the node stopped.
+	closing sync.WaitGroup
+
 	logger *log.Logger
 }
 
@@ -150,6 +163,16 @@ const (
 	defaultMembershipReconcileInterval = 1 * time.Second
 	defaultMetricsSampleInterval       = 5 * time.Second
 	defaultSnapshotSessionTimeout      = 30 * time.Second
+
+	defaultWorkerPollInterval         = 500 * time.Millisecond
+	defaultWorkerStopTimeout          = 10 * time.Second
+	defaultWorkerStallTimeout         = 5 * time.Minute
+	defaultWorkerBarrierTimeout       = 10 * time.Second
+	defaultWorkerEnqueueTimeout       = 1 * time.Second
+	defaultWorkerMaxInflightProposals = 64
+	defaultMaxLeakedWorkers           = 3
+	defaultWorkerRestartBackoffMin    = 1 * time.Second
+	defaultWorkerRestartBackoffMax    = 30 * time.Second
 )
 
 // NodeConfig holds tunable parameters for Node behavior.
@@ -202,6 +225,55 @@ type NodeConfig struct {
 	// fatal-path lines, which always write unfiltered. The zero value is
 	// replaced with DefaultCoreLogPolicy.
 	CoreLogPolicy CoreLogPolicy
+
+	// WorkerPollInterval is how often each shard worker's supervisor re-checks
+	// whether its worker should run when nothing woke it earlier. A missed
+	// signal costs at most one interval.
+	WorkerPollInterval time.Duration
+
+	// WorkerStopTimeout is how long a stopping shard worker may take to return
+	// before it is abandoned. An abandoned worker can no longer write to its
+	// shard (its gate is closed) but its goroutine lives on.
+	WorkerStopTimeout time.Duration
+
+	// WorkerStallTimeout is how long a shard worker that reports progress may go
+	// without reporting it before it is stopped and restarted. Zero means the
+	// default; a negative value disables stall detection.
+	WorkerStallTimeout time.Duration
+
+	// WorkerBarrierTimeout bounds the warm-up barrier a worker waits for before
+	// it starts on a newly elected leader.
+	WorkerBarrierTimeout time.Duration
+
+	// WorkerEnqueueTimeout bounds how long a shard worker's proposal may wait for
+	// the Raft leader loop to accept it. It is also the longest a stopping worker
+	// can hold up closing its gate.
+	WorkerEnqueueTimeout time.Duration
+
+	// WorkerMaxInflightProposals bounds the proposals of one worker instance that
+	// have not resolved yet.
+	WorkerMaxInflightProposals int
+
+	// MaxLeakedWorkers bounds the abandoned instances of one worker on one
+	// replica that may still be alive; at the bound that worker is not started
+	// again.
+	MaxLeakedWorkers int
+
+	// WorkerRestartBackoffMin and WorkerRestartBackoffMax bound the exponential
+	// delay before a worker that failed is restarted.
+	WorkerRestartBackoffMin time.Duration
+	WorkerRestartBackoffMax time.Duration
+
+	// DisabledShardWorkers lists shard workers this node must not run, as
+	// "core/worker" (core is the application's core implementation name), "core/*"
+	// for every worker of a core, or "*" for all workers. It is a node-local
+	// switch read when the node starts: use it to roll a worker out one
+	// environment or node at a time.
+	DisabledShardWorkers []string
+
+	// WorkerLogger receives the diagnostics of shard workers and their
+	// supervisors. nil means slog.Default().
+	WorkerLogger *slog.Logger
 }
 
 var DefaultMonsteraNodeConfig = NodeConfig{
@@ -216,6 +288,16 @@ var DefaultMonsteraNodeConfig = NodeConfig{
 	SnapshotSessionTimeout:      defaultSnapshotSessionTimeout,
 
 	CoreLogPolicy: DefaultCoreLogPolicy,
+
+	WorkerPollInterval:         defaultWorkerPollInterval,
+	WorkerStopTimeout:          defaultWorkerStopTimeout,
+	WorkerStallTimeout:         defaultWorkerStallTimeout,
+	WorkerBarrierTimeout:       defaultWorkerBarrierTimeout,
+	WorkerEnqueueTimeout:       defaultWorkerEnqueueTimeout,
+	WorkerMaxInflightProposals: defaultWorkerMaxInflightProposals,
+	MaxLeakedWorkers:           defaultMaxLeakedWorkers,
+	WorkerRestartBackoffMin:    defaultWorkerRestartBackoffMin,
+	WorkerRestartBackoffMax:    defaultWorkerRestartBackoffMax,
 }
 
 // withDefaults returns the config with every non-positive field replaced by its
@@ -242,7 +324,99 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.CoreLogPolicy == (CoreLogPolicy{}) {
 		c.CoreLogPolicy = DefaultCoreLogPolicy
 	}
+	if c.WorkerPollInterval <= 0 {
+		c.WorkerPollInterval = defaultWorkerPollInterval
+	}
+	if c.WorkerStopTimeout <= 0 {
+		c.WorkerStopTimeout = defaultWorkerStopTimeout
+	}
+	if c.WorkerStallTimeout == 0 {
+		c.WorkerStallTimeout = defaultWorkerStallTimeout
+	}
+	if c.WorkerBarrierTimeout <= 0 {
+		c.WorkerBarrierTimeout = defaultWorkerBarrierTimeout
+	}
+	if c.WorkerEnqueueTimeout <= 0 {
+		c.WorkerEnqueueTimeout = defaultWorkerEnqueueTimeout
+	}
+	if c.WorkerMaxInflightProposals <= 0 {
+		c.WorkerMaxInflightProposals = defaultWorkerMaxInflightProposals
+	}
+	if c.MaxLeakedWorkers <= 0 {
+		c.MaxLeakedWorkers = defaultMaxLeakedWorkers
+	}
+	if c.WorkerRestartBackoffMin <= 0 {
+		c.WorkerRestartBackoffMin = defaultWorkerRestartBackoffMin
+	}
+	if c.WorkerRestartBackoffMax <= 0 {
+		c.WorkerRestartBackoffMax = defaultWorkerRestartBackoffMax
+	}
+	if c.WorkerRestartBackoffMax < c.WorkerRestartBackoffMin {
+		c.WorkerRestartBackoffMax = c.WorkerRestartBackoffMin
+	}
 	return c
+}
+
+// newWorkerRuntime builds the environment shared by the worker supervisors of
+// every replica on this node.
+func (n *Node) newWorkerRuntime() *shardworker.Runtime {
+	cfg := n.nodeConfig
+	return shardworker.NewRuntime(shardworker.Config{
+		PollInterval:   cfg.WorkerPollInterval,
+		StopTimeout:    cfg.WorkerStopTimeout,
+		StallTimeout:   cfg.WorkerStallTimeout,
+		BarrierTimeout: cfg.WorkerBarrierTimeout,
+		EnqueueTimeout: cfg.WorkerEnqueueTimeout,
+		MaxInflight:    cfg.WorkerMaxInflightProposals,
+		MaxLeaked:      cfg.MaxLeakedWorkers,
+		BackoffMin:     cfg.WorkerRestartBackoffMin,
+		BackoffMax:     cfg.WorkerRestartBackoffMax,
+	}, n.workersReady.Load, cfg.DisabledShardWorkers, cfg.WorkerLogger)
+}
+
+// closeReplicaLocked shuts a replica down while n.mu is held, and so without
+// waiting for anything slow: workers are cancelled, Raft is stopped and the core
+// stops accepting worker reads (all quick), and the core itself is closed in the
+// background once the reads still running on it return. A read that never
+// returns therefore cannot hold the node lock or delay a config apply; Stop
+// waits for the background closes.
+func (n *Node) closeReplicaLocked(rep *replica) {
+	rep.beginClose()
+
+	n.closing.Add(1)
+	go func() {
+		defer n.closing.Done()
+		rep.finishClose()
+	}()
+}
+
+// workerSets returns the worker supervisors of every replica on this node. It
+// takes only the node's read lock and never waits for worker code.
+func (n *Node) workerSets() []*shardworker.Set {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	sets := make([]*shardworker.Set, 0, len(n.replicas))
+	for _, r := range n.replicas {
+		if r.workers != nil {
+			sets = append(sets, r.workers)
+		}
+	}
+	return sets
+}
+
+// pokeWorkers wakes every worker supervisor on this node to re-evaluate now
+// instead of at the next poll.
+func (n *Node) pokeWorkers() {
+	shardworker.PokeAll(n.workerSets())
+}
+
+// stopWorkers cancels the workers of every replica with cause node_stopping and
+// waits for them against one shared deadline.
+func (n *Node) stopWorkers() {
+	if !shardworker.StopAll(n.workerRt, n.workerSets(), shardworker.StopNodeStopping) {
+		n.logger.Printf("Timed out waiting for shard workers to stop; continuing shutdown")
+	}
 }
 
 // Stop shuts the node down: it stops serving, closes the transport and every
@@ -260,6 +434,7 @@ func (n *Node) Stop() {
 	n.logger.Printf("Stopping Monstera Node")
 
 	n.nodeState = NodeStateStopped
+	n.workersReady.Store(false)
 	n.setReadyMetric(false)
 
 	// Stop the background loops before tearing down replicas so neither ever
@@ -276,13 +451,21 @@ func (n *Node) Stop() {
 	// Stop split seeding pipelines before closing the parent replicas they read.
 	n.stopSplitters()
 
+	// Stop shard workers before the transport closes (their in-flight proposals
+	// need it) and before any replica closes.
+	n.stopWorkers()
+
 	n.trans.Close()
 
 	n.mu.Lock()
 	for _, b := range n.replicas {
-		b.Close()
+		n.closeReplicaLocked(b)
 	}
 	n.mu.Unlock()
+
+	// The cores close once the reads still running on them return; each wait is
+	// bounded, and they run in parallel.
+	n.closing.Wait()
 
 	n.logger.Printf("Monstera Node stopped")
 
@@ -335,6 +518,8 @@ func (n *Node) Start() {
 	n.refreshTransportConfig(config)
 
 	n.nodeState = NodeStateReady
+	n.workersReady.Store(true)
+	n.pokeWorkers()
 	n.setReadyMetric(true)
 	n.setConfigVersionMetric(config.Version)
 	n.logger.Printf("Node is ready")
@@ -445,6 +630,8 @@ func (n *Node) Bootstrap(ctx context.Context, nodeId string, config *cluster.Con
 	n.refreshTransportConfig(config)
 
 	n.nodeState = NodeStateReady
+	n.workersReady.Store(true)
+	n.pokeWorkers()
 	n.setReadyMetric(true)
 	n.setConfigVersionMetric(config.Version)
 	n.logger.Printf("Node bootstrapped at config version %d; ready", config.Version)
@@ -920,6 +1107,7 @@ func (n *Node) ReplicaStates() []*transport.ReplicaState {
 			ReplicaId: r.replicaId,
 			RaftState: raftState,
 			Frozen:    r.frozenAt() > 0,
+			Workers:   r.workers.States(),
 			Stats: transport.RaftStats{
 				Term:              rs.Term,
 				LastLogIndex:      rs.LastLogIndex,
@@ -1089,6 +1277,11 @@ func (n *Node) UpdateClusterConfig(ctx context.Context, newConfig *cluster.Confi
 	}
 	n.mu.Unlock()
 
+	// The new config's phases are already stored on the replicas (a lock-free
+	// store inside reconcile); wake the supervisors so they act on them now
+	// instead of at the next poll.
+	n.pokeWorkers()
+
 	// Refresh the transport's view of the cluster so it can dial newly added nodes
 	// (and drop connections to removed ones) before membership changes trigger
 	// replication to them.
@@ -1228,12 +1421,22 @@ func (n *Node) reconcileReplicasLocked() error {
 		// Promotion: a previously dormant replica whose shard is no longer
 		// activating starts as a regular replica over its seeded stores. The
 		// Seeder must be discarded before the live Raft is constructed.
+		applicationCore := coreDescriptor.CoreFactoryFunc(p.shard, p.replica)
+		// A bad worker registration fails the apply before anything is built or
+		// discarded, instead of panicking later with the node lock held.
+		if err := validateCoreWorkers(applicationCore); err != nil {
+			applicationCore.Close()
+			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
+		}
 		if _, ok := n.dormant[id]; ok {
 			delete(n.dormant, id)
 			n.logger.Printf("Promoting seeded replica %s (shard %s)", id, p.shard.Id)
 		}
-		applicationCore := coreDescriptor.CoreFactoryFunc(p.shard, p.replica)
-		rep := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, n.raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest)
+		rep, err := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, n.raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, p.app.Implementation, p.shard, n.workerRt)
+		if err != nil {
+			applicationCore.Close()
+			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
+		}
 		n.replicas[id] = rep
 		n.logger.Printf("Created replica %s (shard %s)", id, p.shard.Id)
 	}
@@ -1247,7 +1450,7 @@ func (n *Node) reconcileReplicasLocked() error {
 			continue
 		}
 		n.logger.Printf("Removing replica %s (shard %s)", id, rep.shardId)
-		rep.Close()
+		n.closeReplicaLocked(rep)
 		delete(n.replicas, id)
 		n.dropReplicaData(id)
 	}
@@ -1263,15 +1466,18 @@ func (n *Node) reconcileReplicasLocked() error {
 		n.dropReplicaData(id)
 	}
 
-	// Mark serving replicas of SPLITTING shards: a splitting leader stamps
-	// every proposed update with its shard key so the seeding pipeline can
-	// route entries to children.
+	// Push each serving replica's shard state from the applied config. The phase
+	// decides how a leader stamps updates (a splitting leader stamps every
+	// proposed update with its shard key so the seeding pipeline can route entries
+	// to children) and whether workers run. This is a lock-free store: it happens
+	// in the same critical section that makes the config visible, so a new
+	// proposal sees the new state at once.
 	for id, rep := range n.replicas {
 		p, ok := desired[id]
 		if !ok {
 			continue
 		}
-		rep.setSplitting(p.shard.State == cluster.ShardState_SHARD_STATE_SPLITTING)
+		rep.setPhase(p.shard.State)
 	}
 
 	return nil
@@ -1413,10 +1619,12 @@ func (n *Node) promoteSeededChildren(childReplicaIds []string) error {
 			return fmt.Errorf("promoting replica %s: not in shard %s config", id, d.shardId)
 		}
 		var descriptor ApplicationCoreDescriptor
+		var implementation string
 		found := false
 		for _, a := range n.clusterConfig.Applications {
 			if a.Name == d.applicationName {
 				descriptor, found = n.coreDescriptors[a.Implementation], true
+				implementation = a.Implementation
 				break
 			}
 		}
@@ -1424,11 +1632,20 @@ func (n *Node) promoteSeededChildren(childReplicaIds []string) error {
 			return fmt.Errorf("promoting replica %s: application %s not found", id, d.applicationName)
 		}
 
+		core := descriptor.CoreFactoryFunc(shard, replicaEntry)
+		if err := validateCoreWorkers(core); err != nil {
+			core.Close()
+			return fmt.Errorf("promoting replica %s: %w", id, err)
+		}
+
 		// The Seeder must be discarded before the live Raft is constructed.
 		delete(n.dormant, id)
 
-		core := descriptor.CoreFactoryFunc(shard, replicaEntry)
-		rep := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, n.raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest)
+		rep, err := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, n.raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, implementation, shard, n.workerRt)
+		if err != nil {
+			core.Close()
+			return fmt.Errorf("promoting replica %s: %w", id, err)
+		}
 		n.replicas[id] = rep
 		n.logger.Printf("Promoted seeded replica %s (shard %s)", id, d.shardId)
 	}
@@ -1787,6 +2004,8 @@ func NewNode(baseDir string, coreDescriptors ApplicationCoreDescriptors, nodeCon
 		coreLogQueue:    newCoreLogQueue(coreLogDest, 0),
 		logger:          log.New(os.Stderr, fmt.Sprintf("[%s] ", persistedId), log.LstdFlags),
 	}
+
+	node.workerRt = node.newWorkerRuntime()
 
 	// Default config persistence: atomic write to the node's config path. Tests
 	// override this to simulate a persist failure.

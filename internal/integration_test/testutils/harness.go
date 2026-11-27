@@ -160,8 +160,14 @@ func StartLocalNode(t *testing.T, baseDir, nodeId string, config *cluster.Config
 	t.Helper()
 	nodeConfig := monstera.DefaultMonsteraNodeConfig
 	nodeConfig.UseInMemoryRaftStore = inMemory
+	return StartLocalNodeWith(t, baseDir, nodeId, config, trans, nodeConfig, testcore.NopDescriptors())
+}
 
-	node, err := monstera.NewNode(baseDir, testcore.NopDescriptors(), nodeConfig, trans)
+// StartLocalNodeWith is StartLocalNode with caller-chosen node config and core
+// descriptors.
+func StartLocalNodeWith(t *testing.T, baseDir, nodeId string, config *cluster.Config, trans *local.LocalTransport, nodeConfig monstera.NodeConfig, descriptors monstera.ApplicationCoreDescriptors) *monstera.Node {
+	t.Helper()
+	node, err := monstera.NewNode(baseDir, descriptors, nodeConfig, trans)
 	require.NoError(t, err)
 	node.Start()
 	if node.NodeState() == monstera.NodeStateUnprovisioned {

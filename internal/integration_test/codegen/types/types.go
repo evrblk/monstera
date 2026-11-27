@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/binary"
+	"errors"
 
 	"github.com/evrblk/monstera/cluster"
 )
@@ -151,7 +152,12 @@ func (r *Update2Request) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
+// Validate rejects the field value "invalid", so tests can exercise request
+// validation.
 func (r *Update2Request) Validate() error {
+	if r.Field == "invalid" {
+		return errors.New("invalid field")
+	}
 	return nil
 }
 

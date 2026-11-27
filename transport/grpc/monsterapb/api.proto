@@ -100,6 +100,24 @@ message ReplicaState {
   uint64 seeded_index = 4;
   // True once this (parent) replica applied the split CUTOFF.
   bool frozen = 5;
+  // Observed state of the shard workers of this replica's core.
+  repeated WorkerState workers = 6;
+}
+
+message WorkerState {
+  string name = 1;
+  bool running = 2;
+  // True when this node is configured not to run the worker.
+  bool disabled = 3;
+  // Unix nanoseconds when running last changed; 0 if never.
+  int64 since_unix_nanos = 4;
+  int32 restarts = 5;
+  int32 consecutive_failures = 6;
+  string last_error = 7;
+  // True while the worker should run here but is held back by abandoned
+  // instances that have not returned yet.
+  bool blocked = 8;
+  int32 leaked_instances = 9;
 }
 
 message RaftStats {

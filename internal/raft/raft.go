@@ -110,8 +110,10 @@ type Raft struct {
 	// defaultSnapshotSessionTimeout).
 	snapshotSessionTimeout time.Duration
 
-	// updateTimeout bounds how long r.hraft.Apply waits for a log entry to be
-	// committed and applied before returning an error.
+	// updateTimeout bounds how long r.hraft.Apply waits for the leader loop to
+	// accept a log entry (enqueue it). It does not bound the commit: waiting
+	// for the entry to be committed and applied ends only when it is, or when
+	// leadership is lost.
 	updateTimeout time.Duration
 }
 
@@ -253,19 +255,14 @@ func (r *Raft) IsBootstrapped() bool {
 	return ok
 }
 
+// Update proposes request and waits until it is committed and applied. The
+// update timeout bounds only how long the leader loop may take to accept the
+// entry, not the commit: the call can block until the entry commits or
+// leadership is lost.
 func (r *Raft) Update(request []byte) (any, error) {
-	t1 := time.Now()
-	f := r.hraft.Apply(request, r.updateTimeout)
-	err := f.Error()
-	applyDuration.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId).Observe(time.Since(t1).Seconds())
-	if err != nil {
-		// TODO retry
-		// TODO what if FSM panics?
-		applyErrorsTotal.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId, applyErrorReason(err)).Inc()
-		return nil, err
-	}
-
-	return f.Response(), nil
+	// TODO retry
+	// TODO what if FSM panics?
+	return r.Enqueue(request, r.updateTimeout).Wait()
 }
 
 func (r *Raft) Close() error {

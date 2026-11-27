@@ -17,12 +17,12 @@ var codeCmd = &cobra.Command{
 var codeGenerateCmd = &cobra.Command{
 	Use:   "generate",
 	Short: "Generates RPC stubs, core interfaces and adapters",
-	Long: `Generates RPC stubs, core interfaces, adapters, and validating core
-wrappers from ./monstera.yaml.
+	Long: `Generates RPC stubs, core interfaces, adapters, validating core
+wrappers, and shard worker environments from ./monstera.yaml.
 
 Run it from the directory containing monstera.yaml. It overwrites ./stubs.go,
-./api.go, ./adapters.go, and ./validation.go in that directory. All four
-files are generated in memory first: if the manifest is invalid or
+./api.go, ./adapters.go, ./validation.go, and ./workers.go in that directory.
+All five files are generated in memory first: if the manifest is invalid or
 generation fails, existing output files are left untouched.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		monsteraYaml, err := codegen.LoadMonsteraYaml("./monstera.yaml")
@@ -48,6 +48,10 @@ generation fails, existing output files are left untouched.`,
 		if err != nil {
 			log.Fatalf("failed to generate validation: %v", err)
 		}
+		workers, err := codegen.GenerateWorkers(monsteraYaml)
+		if err != nil {
+			log.Fatalf("failed to generate workers: %v", err)
+		}
 
 		for _, file := range []struct {
 			path    string
@@ -57,6 +61,7 @@ generation fails, existing output files are left untouched.`,
 			{"./api.go", apis},
 			{"./adapters.go", adapters},
 			{"./validation.go", validation},
+			{"./workers.go", workers},
 		} {
 			if err := os.WriteFile(file.path, []byte(file.content), 0644); err != nil {
 				log.Fatalf("failed to write %s: %v", file.path, err)

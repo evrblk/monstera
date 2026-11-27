@@ -17,6 +17,7 @@ Codegen produces four files into the same directory:
 * `adapters.go` with adapters to application cores, that turn binary blobs into method calls on a core.
 * `stubs.go` with service stubs, that turn requests into binary blobs and route them to the correct application core.
 * `validation.go` with a `Validate`-checking wrapper for each application core (see [Request validation](#request-validation) below).
+* `workers.go` with the typed environment and registration option for each core's [shard workers](/docs/shard-workers.md) (see [Shard worker environments](#shard-worker-environments) below).
 
 The adapters record per-method Prometheus metrics, but the metrics are not auto-registered: call the generated
 `RegisterMetrics(prometheus.DefaultRegisterer)` once at startup (alongside `monstera.RegisterMetrics(...)` for the
@@ -219,6 +220,42 @@ What is left for you to implement:
 * `Validate() error` on every `*Request` payload type, sharded or not. See
   [Request validation](#request-validation) below.
 * `MarshalBinary` / `UnmarshalBinary` on all request and response payload types.
+
+## Shard worker environments
+
+For every core, codegen also writes `workers.go` with what a [shard worker](/docs/shard-workers.md) of that core is
+built from. For `GrackleLocks`:
+
+```go
+type GrackleLocksWorkerEnv struct {
+    Shard   *cluster.Shard         // a copy: the shard's id and immutable key bounds
+    Reader  GrackleLocksReaderApi  // typed reads of this replica's core, in-process, no marshaling
+    Updater GrackleLocksUpdaterApi // typed updates, proposed through this shard's Raft group
+    Logger  *slog.Logger
+}
+
+type GrackleLocksWorkerFactory func(env *GrackleLocksWorkerEnv) monstera.ShardWorker
+
+// registers a worker on the core's adapter; repeatable, one name per worker
+func WithGrackleLocksShardWorker(name string, factory GrackleLocksWorkerFactory) GrackleLocksAdapterOption
+```
+
+`Reader` has one method per `read_method` (`GetLock(ctx, req)`), taking the payload type and returning the response
+payload; it runs the request through the validating core, and an application error from the core comes back as an
+error. `Updater` has one method per `update_method` with the client stub's signature minus the shard id
+(`AcquireLock(ctx, req, opts...)`); it validates and marshals the request and proposes it. A sharded request whose
+`ShardKey()` is outside the shard's bounds fails with an `InvalidRequest` error and is never proposed.
+
+The option is passed to the core's adapter constructor, and the nonclustered stub gets the same registrations through
+its cores factory (`GrackleLocksWorkers`) and runs them between its `Start()` and `Stop()`:
+
+```go
+coreapis.NewGrackleLocksCoreAdapter(nodeId, shardId, replicaId, lower, upper, core,
+    coreapis.WithGrackleLocksShardWorker("gc", locks.NewGCWorker))
+```
+
+The option name contains the core name, so a package with several cores has one option per core, and a worker is
+checked against its core at compile time.
 
 ## Request validation
 

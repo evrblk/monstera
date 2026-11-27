@@ -117,8 +117,7 @@ func writeCoreLogBatch(dest slog.Handler, batch coreLogBatch) {
 
 // coreLogQueue is a small, bounded, non-blocking per-node queue draining
 // buffered core-log batches into a real destination slog.Handler on a
-// background goroutine. Apply must never block on log I/O — the same
-// requirement notes/monstera/events-design.md places on the Events bus — so
+// background goroutine. Apply must never block on log I/O, so
 // a full queue drops the batch and counts it (coreLogDropped) rather than
 // blocking the raft commit that produced it.
 type coreLogQueue struct {

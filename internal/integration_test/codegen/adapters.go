@@ -46,12 +46,14 @@ type MyCoreCoreAdapter struct {
 	shardUpperBound cluster.ShardKey
 
 	myCoreCore MyCoreCoreApi
+
+	workers []MyCoreWorkerRegistration
 }
 
 var _ monstera.ApplicationCore = &MyCoreCoreAdapter{}
 
-func NewMyCoreCoreAdapter(nodeId string, shardId string, replicaId string, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey, myCoreCore MyCoreCoreApi) *MyCoreCoreAdapter {
-	return &MyCoreCoreAdapter{
+func NewMyCoreCoreAdapter(nodeId string, shardId string, replicaId string, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey, myCoreCore MyCoreCoreApi, opts ...MyCoreAdapterOption) *MyCoreCoreAdapter {
+	a := &MyCoreCoreAdapter{
 		myCoreCore:      myCoreCore,
 		nodeId:          nodeId,
 		replicaId:       replicaId,
@@ -59,6 +61,10 @@ func NewMyCoreCoreAdapter(nodeId string, shardId string, replicaId string, shard
 		shardLowerBound: shardLowerBound,
 		shardUpperBound: shardUpperBound,
 	}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
 }
 
 func (a *MyCoreCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {

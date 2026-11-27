@@ -329,12 +329,34 @@ the generated `*MonsteraStub` over a Monstera client; for local development and 
 nonclustered stub runs the same cores in one process with zero mocking (see
 [Single Node Mode](/docs/single-node-mode.md)).
 
-## Step 9: Drive time-based behavior from outside
+## Step 9: Drive time-based behavior with workers
 
 Cores cannot use timers, TTLs, or background goroutines — nothing may happen except as the result of an applied
 message. Expiration and garbage collection are therefore modeled as ordinary update methods, usually
-`sharded: false` so a worker can target every shard explicitly, and invoked by a stateless external worker that
-supplies the time:
+`sharded: false` so a worker can target a shard explicitly, and driven by a worker that supplies the time.
+
+The worker is best written as a [shard worker](/docs/shard-workers.md): a function in the core's package that Monstera
+runs on every shard's Raft leader, with typed access to the shard's local state and to updates proposed through the
+shard's own Raft group:
+
+```go
+func NewGCWorker(env *coreapis.GrackleLocksWorkerEnv) monstera.ShardWorker {
+    return monstera.RunEvery(5*time.Second, 30*time.Second, func(ctx context.Context) error {
+        _, err := env.Updater.RunLocksGarbageCollection(ctx, &corepb.RunLocksGarbageCollectionRequest{
+            GcRecordsPageSize: 100,
+            MaxVisitedLocks:   1000,
+        })
+        return err
+    })
+}
+
+// registered where the core is constructed
+coreapis.NewGrackleLocksCoreAdapter(/* ... */, locks.NewCore(/* ... */),
+    coreapis.WithGrackleLocksShardWorker("gc", locks.NewGCWorker))
+```
+
+Work that needs a cluster-wide view (one scheduler per application rather than per shard) cannot be a shard worker.
+It is a stateless external worker that calls the cluster through a client:
 
 ```go
 // external worker, NOT inside the core
@@ -347,10 +369,12 @@ for _, shardId := range shards {
 }
 ```
 
-Inside the core the GC update compares stored expiry timestamps against `req.Now` and deletes in bounded batches —
-the request carries page-size limits because each invocation is one Raft-applied update and must not stall the
-shard's write thread. The worker being external keeps the core deterministic: if the same GC message is replayed
-next week, it deletes exactly the same rows.
+Either way, inside the core the GC update compares stored expiry timestamps against `req.Now` and deletes in bounded
+batches — the request carries page-size limits because each invocation is one Raft-applied update and must not stall
+the shard's write thread. The worker being outside the state machine keeps the core deterministic: if the same GC
+message is replayed next week, it deletes exactly the same rows. Because two workers for one shard can briefly
+overlap (a worker mid-failover, an external worker next to an in-process one), every update a worker proposes must
+be idempotent or conditional on state it re-validates inside the update.
 
 ## Step 10: Test
 
@@ -395,5 +419,5 @@ See [Testing](/docs/testing.md) for the full testing strategy, including integra
   bounds-filters, and rebuilds indexes; `Close` touches only core-owned resources.
 * Node registers descriptors with the right `CoreType`; metrics registered; nonclustered stub used for local dev
   and integration tests.
-* No `time.Now()`, no `math/rand`, no TTLs, no goroutines, no external calls inside the core; GC driven by an
-  external worker through explicit update methods.
+* No `time.Now()`, no `math/rand`, no TTLs, no goroutines, no external calls inside the core; GC driven by a shard
+  worker (or an external one) through explicit, idempotent update methods.

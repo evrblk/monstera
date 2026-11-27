@@ -7,6 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/evrblk/monstera/internal/raft"
+	"github.com/evrblk/monstera/internal/shardworker"
 )
 
 var (
@@ -132,6 +133,7 @@ func RegisterMetrics(registerer prometheus.Registerer) {
 		configVersion,
 		replicaCommitLag,
 	}
+	collectors = append(collectors, shardworker.Collectors()...)
 	collectors = append(collectors, raft.Collectors()...)
 
 	for _, c := range collectors {

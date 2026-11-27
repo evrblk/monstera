@@ -292,14 +292,19 @@ type myCoreCoreNonclusteredAdapter struct {
 	id         string
 	lowerBound cluster.ShardKey
 	upperBound cluster.ShardKey
+	workers    []MyCoreWorkerRegistration
 }
 
 type MyStubNonclusteredApplicationCoresFactory struct {
 	MyCoreCoreFactoryFunc func(shardId string, lowerBound cluster.ShardKey, upperBound cluster.ShardKey) MyCoreCoreApi
+	// Workers of MyCore, started by the stub's Start for every shard.
+	MyCoreWorkers []MyCoreWorkerRegistration
 }
 type MyStubNonclusteredStub struct {
 	myCoreCores []*myCoreCoreNonclusteredAdapter
 	logger      *slog.Logger
+	workersMu   sync.Mutex
+	workers     *monstera.StandaloneWorkers
 }
 
 var _ MyStubClientApi = &MyStubNonclusteredStub{}
@@ -481,6 +486,67 @@ func (s *MyStubNonclusteredStub) ListShards(applicationName string) ([]string, e
 	}
 }
 
+// Start starts the shard workers registered in the cores factory, one instance per
+// shard. Every shard is always led and ACTIVE here, so a worker runs from Start until
+// Stop, restarted with backoff if it fails. Its updates are serialized with every
+// other write to the shard. Calling Start again is a no-op.
+func (s *MyStubNonclusteredStub) Start() {
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+	if s.workers != nil {
+		return
+	}
+	workers := monstera.NewStandaloneWorkers(s.logger)
+
+	for _, adapter := range s.myCoreCores {
+		if len(adapter.workers) == 0 {
+			continue
+		}
+		adapter := adapter
+		// The same adapter a clustered node uses builds the env and dispatches proposals.
+		coreAdapter := NewMyCoreCoreAdapter(adapter.id, adapter.id, adapter.id, adapter.lowerBound, adapter.upperBound, adapter.core)
+		coreAdapter.workers = adapter.workers
+		workers.Add(monstera.StandaloneShard{
+			Propose: func(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error) {
+				adapter.mu.Lock()
+				defer adapter.mu.Unlock()
+				resp, err := coreAdapter.Update(rpcRequest, s.logger)
+				if err != nil {
+					return nil, err
+				}
+				return resp.Data, nil
+			},
+			ReadLocal: func(fn func(log *slog.Logger) error) error {
+				adapter.mu.RLock()
+				defer adapter.mu.RUnlock()
+				return fn(s.logger)
+			},
+			Shard: &cluster.Shard{
+				Id:         adapter.id,
+				LowerBound: uint32(adapter.lowerBound),
+				State:      cluster.ShardState_SHARD_STATE_ACTIVE,
+				UpperBound: uint32(adapter.upperBound),
+			},
+			Specs: coreAdapter.ShardWorkers(),
+		})
+	}
+
+	workers.Start()
+	s.workers = workers
+}
+
+// Stop stops the shard workers started by Start and waits for them (bounded).
+// Calling Stop without Start, or twice, is a no-op.
+func (s *MyStubNonclusteredStub) Stop() {
+	s.workersMu.Lock()
+	workers := s.workers
+	s.workers = nil
+	s.workersMu.Unlock()
+	if workers != nil {
+		workers.Stop()
+	}
+}
+
 func NewMyStubNonclusteredStub(shardsPerApp int, coresFactory *MyStubNonclusteredApplicationCoresFactory, logger *slog.Logger) *MyStubNonclusteredStub {
 	if shardsPerApp < 1 || int64(shardsPerApp) > int64(cluster.KeyspacePerApplication) || shardsPerApp&(shardsPerApp-1) != 0 {
 		panic(fmt.Sprintf("shardsPerApp must be a power of 2 between 1 and 2^32, got %d", shardsPerApp))
@@ -500,7 +566,7 @@ func NewMyStubNonclusteredStub(shardsPerApp int, coresFactory *MyStubNonclustere
 		sl, su := cluster.ShortenBounds(lowerBound.Bytes(), upperBound.Bytes())
 
 		myCoreShardId := fmt.Sprintf("%s_%x_%x", "MyCore", sl, su)
-		myCoreCores[i] = &myCoreCoreNonclusteredAdapter{core: coresFactory.MyCoreCoreFactoryFunc(myCoreShardId, lowerBound, upperBound), id: myCoreShardId, lowerBound: lowerBound, upperBound: upperBound}
+		myCoreCores[i] = &myCoreCoreNonclusteredAdapter{core: coresFactory.MyCoreCoreFactoryFunc(myCoreShardId, lowerBound, upperBound), id: myCoreShardId, lowerBound: lowerBound, upperBound: upperBound, workers: coresFactory.MyCoreWorkers}
 
 	}
 	return &MyStubNonclusteredStub{myCoreCores: myCoreCores, logger: logger}

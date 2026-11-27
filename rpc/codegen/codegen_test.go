@@ -264,3 +264,54 @@ func TestGeneratedNonclusteredStubUsesBinarySearch(t *testing.T) {
 	require.Contains(t, out, "adapter, err := s.findCoreAAdapter(shardKey)")
 	require.Contains(t, out, "adapter, err := s.findCoreBAdapter(shardKey)")
 }
+
+// TestGenerateWorkersEmitsAnEnvPerCore checks the per-core worker surface: the
+// typed env, the reader and updater, the registration option and the adapter's
+// side of ShardWorkerSource. Option names carry the core name, so several cores
+// in one package never collide.
+func TestGenerateWorkersEmitsAnEnvPerCore(t *testing.T) {
+	out, err := GenerateWorkers(validYaml())
+	require.NoError(t, err)
+
+	for _, core := range []string{"CoreA", "CoreB"} {
+		require.Contains(t, out, "type "+core+"WorkerEnv struct")
+		require.Contains(t, out, "type "+core+"ReaderApi interface")
+		require.Contains(t, out, "type "+core+"UpdaterApi interface")
+		require.Contains(t, out, "func With"+core+"ShardWorker(name string, factory "+core+"WorkerFactory)")
+		require.Contains(t, out, "func (a *"+core+"CoreAdapter) ShardWorkers() []monstera.ShardWorkerSpec")
+	}
+
+	// The reader goes through the framework's read path and the validating core;
+	// the updater checks bounds for sharded methods only, then proposes.
+	require.Contains(t, out, "r.host.ReadLocal(")
+	require.Contains(t, out, "NewCoreAValidatingCore(a.coreACore)")
+	require.Contains(t, out, "checkShardBounds(methodReq.ShardKey(), u.lowerBound, u.upperBound)")
+	require.Contains(t, out, "u.host.Propose(ctx, rpcReqBytes, methodReq.ShardKey(), true)")
+	require.Contains(t, out, "u.host.Propose(ctx, rpcReqBytes, 0, false)", "unsharded updates are proposed shard-wide")
+}
+
+// TestGeneratedAdaptersAcceptWorkerOptions checks that every adapter constructor
+// takes the worker options and carries the registrations.
+func TestGeneratedAdaptersAcceptWorkerOptions(t *testing.T) {
+	out, err := GenerateAdapters(validYaml())
+	require.NoError(t, err)
+
+	require.Contains(t, out, "opts ...CoreAAdapterOption")
+	require.Contains(t, out, "workers []CoreAWorkerRegistration")
+	require.Contains(t, out, "for _, opt := range opts {")
+}
+
+// TestGeneratedNonclusteredStubHostsWorkers checks that every nonclustered stub
+// can start and stop the workers registered in its cores factory, also when
+// stubs share cores.
+func TestGeneratedNonclusteredStubHostsWorkers(t *testing.T) {
+	out, err := GenerateStubs(validYaml())
+	require.NoError(t, err)
+
+	for _, stub := range []string{"First", "Second"} {
+		require.Contains(t, out, "func (s *"+stub+"NonclusteredStub) Start()")
+		require.Contains(t, out, "func (s *"+stub+"NonclusteredStub) Stop()")
+	}
+	require.Contains(t, out, "CoreAWorkers []CoreAWorkerRegistration")
+	require.Contains(t, out, "CoreBWorkers []CoreBWorkerRegistration")
+}

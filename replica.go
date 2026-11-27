@@ -2,6 +2,7 @@ package monstera
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"github.com/evrblk/monstera/internal/raft"
 	"github.com/evrblk/monstera/internal/replication"
 	"github.com/evrblk/monstera/internal/replication/replicationpb"
+	"github.com/evrblk/monstera/internal/shardworker"
 	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport"
 )
@@ -31,19 +33,49 @@ type replica struct {
 	raft         *raft.Raft
 	commandCodec replication.CommandCodec
 
-	// splitting is set by the node (from its applied config) while this
-	// replica's shard is SPLITTING. A splitting leader stamps every proposed
-	// update with its shard key so the split seeder can route entries to
-	// children without decoding payloads.
-	splitting atomic.Bool
+	// updateTimeout bounds how long a proposal may wait for the Raft leader loop
+	// to accept it (see raft.Raft.Enqueue).
+	updateTimeout time.Duration
+
+	// phase is the lifecycle state of this replica's shard (a cluster.ShardState),
+	// pushed by the node from its applied config. While SPLITTING, a leader
+	// stamps every proposed update with its shard key so the split seeder can
+	// route entries to children without decoding payloads; only ACTIVE shards run
+	// workers. It is one atomic so that a decision and the routing stamp of the
+	// same proposal can be made from a single load.
+	phase atomic.Int32
+
+	// removed is set, before the replica is closed, when the node removes it. It
+	// is a lock-free store that the worker gate re-reads for every proposal.
+	removed atomic.Bool
+
+	// workers supervises this replica's shard workers; nil when the core has
+	// none.
+	workers *shardworker.Set
 
 	logger *log.Logger
 }
 
-// setSplitting marks this replica's shard as splitting (or not); toggled by
-// the node on every config reconcile.
-func (r *replica) setSplitting(v bool) {
-	r.splitting.Store(v)
+// setPhase records the lifecycle state of this replica's shard; the node calls
+// it on every config reconcile. A lock-free store, safe under the node lock.
+func (r *replica) setPhase(s cluster.ShardState) {
+	r.phase.Store(int32(s))
+}
+
+// loadPhase returns the lifecycle state last recorded by setPhase.
+func (r *replica) loadPhase() cluster.ShardState {
+	return cluster.ShardState(r.phase.Load())
+}
+
+// markRemoved records that the node is removing this replica, so workers stop
+// proposing and reading before the replica is closed. A lock-free store, safe
+// under the node lock.
+func (r *replica) markRemoved() {
+	r.removed.Store(true)
+}
+
+func (r *replica) isRemoved() bool {
+	return r.removed.Load()
 }
 
 func (r *replica) Read(request []byte) (response *ReadResponse, err error) {
@@ -79,21 +111,24 @@ func (r *replica) Read(request []byte) (response *ReadResponse, err error) {
 // it is stamped into the replicated command's routing only while the shard is
 // splitting, so seeded entries can be routed to children by key.
 func (r *replica) Update(request []byte, shardKey cluster.ShardKey, hasShardKey bool) (updateResponse *UpdateResponse, raftLogIndex uint64, err error) {
-	t1 := time.Now()
-	defer func() {
-		result := "ok"
-		if err != nil {
-			result = "error"
-		}
-		replicaUpdateDuration.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId).Observe(time.Since(t1).Seconds())
-		replicaUpdatesTotal.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId, result).Inc()
-	}()
+	return r.update(r.loadPhase(), request, shardKey, hasShardKey, r.updateTimeout).wait()
+}
+
+// update hands an update to the Raft leader loop and returns without waiting for
+// it to commit; the returned pendingUpdate's wait does that. phase is the shard
+// phase the update is routed under: the caller loads it once and uses the same
+// value for any decision it makes, so a decision and the routing stamp of one
+// proposal cannot disagree about whether the shard is splitting.
+// enqueueTimeout bounds only how long the leader loop may take to accept the
+// entry.
+func (r *replica) update(phase cluster.ShardState, request []byte, shardKey cluster.ShardKey, hasShardKey bool, enqueueTimeout time.Duration) *pendingUpdate {
+	p := &pendingUpdate{r: r, start: time.Now()}
 
 	cmd := &replicationpb.MonsteraCommand{
 		Payload: request,
 		Type:    replicationpb.CommandType_COMMAND_TYPE_UPDATE,
 	}
-	if r.splitting.Load() {
+	if phase == cluster.ShardState_SHARD_STATE_SPLITTING {
 		if hasShardKey {
 			cmd.Routing = replicationpb.CommandRouting_COMMAND_ROUTING_SHARDED
 			cmd.ShardKey = uint32(shardKey)
@@ -104,12 +139,44 @@ func (r *replica) Update(request []byte, shardKey cluster.ShardKey, hasShardKey 
 
 	cmdBytes, err := r.commandCodec.Encode(cmd)
 	if err != nil {
-		return nil, 0, err
+		p.err = err
+		return p
 	}
 
 	replicaCommandBytes.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId).Observe(float64(len(cmdBytes)))
 
-	response, err := r.raft.Update(cmdBytes)
+	p.raftUpdate = r.raft.Enqueue(cmdBytes, enqueueTimeout)
+	return p
+}
+
+// pendingUpdate is an update that was handed to Raft and is waiting to commit.
+// wait must be called exactly once.
+type pendingUpdate struct {
+	r          *replica
+	start      time.Time
+	raftUpdate *raft.PendingUpdate
+	err        error // set instead of raftUpdate when the update was never enqueued
+}
+
+// wait blocks until the update is committed and applied (or fails) and returns
+// the core's response and the Raft log index it committed at. It records the
+// replica update metrics.
+func (p *pendingUpdate) wait() (updateResponse *UpdateResponse, raftLogIndex uint64, err error) {
+	r := p.r
+	defer func() {
+		result := "ok"
+		if err != nil {
+			result = "error"
+		}
+		replicaUpdateDuration.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId).Observe(time.Since(p.start).Seconds())
+		replicaUpdatesTotal.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId, result).Inc()
+	}()
+
+	if p.err != nil {
+		return nil, 0, p.err
+	}
+
+	response, err := p.raftUpdate.Wait()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -124,6 +191,29 @@ func (r *replica) Update(request []byte, shardKey cluster.ShardKey, hasShardKey 
 	default:
 		return nil, 0, fmt.Errorf("invalid response type %T", response)
 	}
+}
+
+// readLocal runs fn as a core read on behalf of a shard worker, with the same
+// logging, metrics and fatal-error policy as Read: a failure of fn shuts the
+// replica down and is reported as ErrReplicaFatal, a read racing the replica's
+// removal gets ErrWorkerHalted.
+func (r *replica) readLocal(fn func(log *slog.Logger) error) (err error) {
+	t1 := time.Now()
+	defer func() {
+		result := "ok"
+		if err != nil {
+			result = "error"
+		}
+		replicaReadDuration.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId).Observe(time.Since(t1).Seconds())
+		replicaReadsTotal.WithLabelValues(r.nodeId, r.applicationName, r.shardId, r.replicaId, result).Inc()
+	}()
+
+	err = r.core.readLocal(fn)
+	if errors.Is(err, ErrReplicaFatal) {
+		r.logger.Printf("error in core read from a shard worker, shutting down raft: %v", err)
+		r.raft.Close()
+	}
+	return err
 }
 
 // frozenAt returns the log index this replica's shard was frozen at by a
@@ -165,12 +255,29 @@ func (r *replica) SplitCutoff(childShardIds []string) (uint64, error) {
 	return result.index, nil
 }
 
-func (r *replica) Close() {
+// beginClose stops the replica and returns without waiting for any read that is
+// still running on its core, so it is safe under the node lock: the workers are
+// told to stop (a worker that is already stopping is unaffected), Raft is shut
+// down, and the core refuses new worker reads. The replica is not fully closed
+// until finishClose has run.
+func (r *replica) beginClose() {
+	r.markRemoved()
+	r.workers.Shutdown(StopReplicaRemoved)
+
 	// Close the Raft node
 	r.raft.Close()
 
-	// Close the application core
-	r.core.Close()
+	r.core.closed.Store(true)
+}
+
+// finishClose closes the application core once the reads running on it have
+// returned, waiting at most the adapter's close wait. It can block on core code
+// (a client read or a worker's read function), so it must not run under the node
+// lock.
+func (r *replica) finishClose() {
+	if !r.core.Close() {
+		r.logger.Printf("a core read was still running when the core was closed")
+	}
 }
 
 func (r *replica) GetRaftStats() raft.RaftStats {
@@ -248,9 +355,19 @@ func (r *replica) GetReplicaId() string {
 // newReplica creates a replica hosted on the node identified by nodeId. The
 // node id doubles as this replica's Raft transport address and labels its
 // metrics.
+//
+// shard is the shard's entry in the applied config, and coreName the name of
+// the core implementation serving it; both identify the replica's workers.
 func newReplica(baseDir string, applicationName string, shardId string, replicaId string,
 	nodeId string, core ApplicationCore, trans transport.DataPlane, raftStore *store.BadgerStore, restoreSnapshotOnStart bool, updateTimeout time.Duration, snapshotSessionTimeout time.Duration,
-	coreLogPolicy CoreLogPolicy, coreLogQueue *coreLogQueue, coreLogDest slog.Handler) *replica {
+	coreLogPolicy CoreLogPolicy, coreLogQueue *coreLogQueue, coreLogDest slog.Handler,
+	coreName string, shard *cluster.Shard, workerRt *shardworker.Runtime) (*replica, error) {
+	// Validate the worker registrations before anything runs: a bad one must not
+	// leave a half-built replica with a live Raft instance behind.
+	if err := validateCoreWorkers(core); err != nil {
+		return nil, err
+	}
+
 	commandCodec := &replication.ProtoCommandCodec{}
 
 	// The cutoff marker must be readable and writable before the Raft instance
@@ -276,6 +393,9 @@ func newReplica(baseDir string, applicationName string, shardId string, replicaI
 		coreLogDest:     coreLogDest,
 	}
 	adapter.frozen.Store(cutoffIndex)
+	if workerRt != nil {
+		adapter.closeWait = workerRt.Config.StopTimeout
+	}
 
 	rep := &replica{
 		nodeId:          nodeId,
@@ -284,29 +404,46 @@ func newReplica(baseDir string, applicationName string, shardId string, replicaI
 		replicaId:       replicaId,
 		core:            adapter,
 		commandCodec:    commandCodec,
+		updateTimeout:   updateTimeout,
 		logger:          log.New(os.Stderr, fmt.Sprintf("[%s]", replicaId), log.LstdFlags),
 	}
+	rep.setPhase(shard.State)
 
 	rep.raft = raft.NewRaft(baseDir, nodeId, applicationName, shardId, replicaId, adapter, trans, raftStore, restoreSnapshotOnStart, updateTimeout, snapshotSessionTimeout)
 
 	// raft and replayFloor can only be set after raft.NewRaft returns (the
 	// adapter is handed to it as the AppCore before the *raft.Raft it wraps
-	// exists) — mirrors notes/monstera/events-design.md §5's identical
-	// bootstrapping for the Events bus's replay gate. replayFloor is the
-	// CommitIndex this replica already knew about before this process/attach
-	// cycle began; every Apply at or below it is replay, not a new commit.
+	// exists). replayFloor is the CommitIndex this replica already knew about
+	// before this process/attach cycle began; every Apply at or below it is
+	// replay, not a new commit.
 	adapter.raft = rep.raft
 	adapter.replayFloor = rep.raft.GetRaftStats().CommitIndex
 
-	return rep
+	// Workers start last: their supervisors read the Raft instance and the
+	// phase. They stay idle until the node is ready.
+	if src, ok := core.(ShardWorkerSource); ok && workerRt != nil {
+		if specs := workerSpecs(src.ShardWorkers()); len(specs) > 0 {
+			rep.workers = shardworker.NewSet(replicaWorkerBackend{rep}, coreName, shard, specs, workerRt)
+			rep.workers.Start()
+		}
+	}
+
+	return rep, nil
 }
 
 type appCoreAdapter struct {
-	// coreMu protects core from concurrent reads during snapshot restoration.
-	// Read acquires RLock; Restore acquires Lock.
+	// coreMu protects core from concurrent reads during snapshot restoration
+	// and from being closed under a worker's read. Read acquires RLock;
+	// Restore and Close acquire Lock.
 	coreMu       sync.RWMutex
 	core         ApplicationCore
 	commandCodec replication.CommandCodec
+
+	// closed is set when Close begins; readLocal fails fast with ErrWorkerHalted
+	// from then on, without waiting for the core lock. closeWait bounds how long
+	// Close waits for reads that are still running.
+	closed    atomic.Bool
+	closeWait time.Duration
 
 	// cutoffMarker persists the split freeze; frozen caches its value (the
 	// cutoff log index, 0 = live). frozen is written on the Raft FSM thread
@@ -378,6 +515,32 @@ func (a *appCoreAdapter) Read(request []byte) *ReadResponse {
 	return &ReadResponse{
 		Data: resp.Data,
 	}
+}
+
+// readLocal runs fn as a core read for a shard worker: under the core's read
+// lock, with a per-call core logger whose lines are disposed of exactly as
+// Read's are. A failure of fn is the same internal error Read treats as fatal;
+// here it is returned as ErrReplicaFatal (never panicked into the worker's
+// goroutine) for the replica to act on. A closed core yields ErrWorkerHalted.
+func (a *appCoreAdapter) readLocal(fn func(log *slog.Logger) error) error {
+	if a.closed.Load() {
+		return ErrWorkerHalted
+	}
+	a.coreMu.RLock()
+	defer a.coreMu.RUnlock()
+	// Close sets closed before it takes the write lock, so a read that got in
+	// after it began sees the flag here.
+	if a.closed.Load() {
+		return ErrWorkerHalted
+	}
+
+	logger, h := newCoreLogger()
+	err := a.guardedRead(logger, fn)
+	a.flushReadLog(h.lines, err)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrReplicaFatal, err)
+	}
+	return nil
 }
 
 func (a *appCoreAdapter) Apply(index uint64, request []byte) any {
@@ -514,17 +677,29 @@ func (a *appCoreAdapter) flushCoreLog(index uint64, records []slog.Record, err e
 // converts a raw panic in a.core.Read into an error, and logs either
 // failure shape through the same logger the core was already writing to.
 func (a *appCoreAdapter) callCoreRead(request []byte, logger *slog.Logger) (resp *ReadResponse, err error) {
+	err = a.guardedRead(logger, func(logger *slog.Logger) error {
+		var readErr error
+		resp, readErr = a.core.Read(request, logger)
+		return readErr
+	})
+	return resp, err
+}
+
+// guardedRead runs a core read, converts a raw panic in it into an error, and
+// logs either failure shape through the logger the core was already writing to,
+// so the flushed core log always records the failure.
+func (a *appCoreAdapter) guardedRead(logger *slog.Logger, read func(logger *slog.Logger) error) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			logger.Error("panic in core.Read", "panic", p, "stack", string(debug.Stack()))
 			err = fmt.Errorf("core.Read panicked: %v", p)
 		}
 	}()
-	resp, err = a.core.Read(request, logger)
+	err = read(logger)
 	if err != nil {
 		logger.Error("core.Read returned an error", "error", err)
 	}
-	return resp, err
+	return err
 }
 
 // flushReadLog is flushCoreLog's counterpart for Read: same disposition
@@ -585,9 +760,43 @@ func (a *appCoreAdapter) Restore(reader io.ReadCloser) error {
 	return err
 }
 
-func (a *appCoreAdapter) Close() {
+// Close closes the core once no read is running on it. It marks the adapter
+// closed first, so no new worker read starts, then takes coreMu for writing, so
+// a worker's in-flight ReadLocal finishes before the core goes away. A read
+// whose function never returns would hold that wait forever, and Close runs
+// under the node lock, so the wait is bounded: after closeWait the core is
+// closed under the stuck read, which is what every read racing a removal used to
+// get. It reports whether it closed cleanly.
+func (a *appCoreAdapter) Close() (clean bool) {
+	a.closed.Store(true)
+
+	acquired := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		a.coreMu.Lock()
+		close(acquired)
+		<-release
+		a.coreMu.Unlock()
+	}()
+	defer close(release)
+
+	wait := a.closeWait
+	if wait <= 0 {
+		wait = defaultCoreCloseWait
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-acquired:
+		clean = true
+	case <-timer.C:
+	}
 	a.core.Close()
+	return clean
 }
+
+const defaultCoreCloseWait = 10 * time.Second
 
 // instrumentedSnapshot wraps an ApplicationCoreSnapshot to measure snapshot
 // persist duration and size. The actual Write is driven later by the Raft

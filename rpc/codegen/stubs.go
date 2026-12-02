@@ -362,7 +362,8 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 	f.Type().Id(applicationCoresFactoryType).StructFunc(func(g *Group) {
 		for _, core := range cores {
 			g.Id(core.Name+"CoreFactoryFunc").Func().Params(Id("shardId").String(), Id("lowerBound").Qual(clusterPkg, "ShardKey"), Id("upperBound").Qual(clusterPkg, "ShardKey")).Qual(cfg.GoCode.OutputPackage, core.Name+"CoreApi")
-			g.Comment("Workers of " + core.Name + ", started by the stub's Start for every shard.")
+			g.Comment("Workers of " + core.Name + ", started by the stub's Start for every shard. The stub")
+			g.Comment("has one replica per shard, so a worker runs once per shard whatever its placement.")
 			g.Id(core.Name + "Workers").Index().Id(core.Name + "WorkerRegistration")
 		}
 	})
@@ -647,7 +648,8 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 						Id("UpperBound"): Uint32().Call(Id("adapter").Dot("upperBound")),
 						Id("State"):      Qual(clusterPkg, "ShardState_SHARD_STATE_ACTIVE"),
 					}),
-					Id("Specs"): Id("coreAdapter").Dot("ShardWorkers").Call(),
+					Id("ReplicaId"): Id("adapter").Dot("id"),
+					Id("Specs"):     Id("coreAdapter").Dot("ShardWorkers").Call(),
 					Id("Propose"): Func().Params(
 						Id("ctx").Qual("context", "Context"),
 						Id("rpcRequest").Index().Byte(),

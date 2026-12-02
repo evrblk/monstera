@@ -216,6 +216,35 @@ func TestRunEveryIgnoresStopSignalsFromTheGate(t *testing.T) {
 	}
 }
 
+// A worker that runs on every replica and proposes is misplaced, and retrying
+// cannot help: it ends with the error instead of failing tick after tick as if it
+// were alive. The failed tick is still recorded, so the worker's state carries
+// the reason.
+func TestRunEveryEndsAWorkerThatIsReadOnly(t *testing.T) {
+	for name, err := range map[string]error{
+		"direct":  ErrWorkerReadOnly,
+		"wrapped": fmt.Errorf("updating: %w", ErrWorkerReadOnly),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ticks := 0
+			h := startRunEvery(t, RunEvery(time.Second, time.Second, func(ctx context.Context) error {
+				ticks++
+				return err
+			}))
+
+			h.clock.Advance(h.clock.nextTimerDuration(t))
+			require.Equal(t, tickRecord{result: "error", err: err}, <-h.ticks)
+			select {
+			case got := <-h.done:
+				require.ErrorIs(t, got, ErrWorkerReadOnly)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the worker kept running after proposing from a replica worker")
+			}
+			require.Equal(t, 1, ticks)
+		})
+	}
+}
+
 func TestRunEveryReturnsPromptlyWhenCancelledWhileWaiting(t *testing.T) {
 	h := startRunEvery(t, RunEvery(time.Hour, time.Second, func(ctx context.Context) error { return nil }))
 	h.clock.nextTimerDuration(t)

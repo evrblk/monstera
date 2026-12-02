@@ -277,8 +277,15 @@ func TestGenerateWorkersEmitsAnEnvPerCore(t *testing.T) {
 		require.Contains(t, out, "type "+core+"WorkerEnv struct")
 		require.Contains(t, out, "type "+core+"ReaderApi interface")
 		require.Contains(t, out, "type "+core+"UpdaterApi interface")
-		require.Contains(t, out, "func With"+core+"ShardWorker(name string, factory "+core+"WorkerFactory)")
 		require.Contains(t, out, "func (a *"+core+"CoreAdapter) ShardWorkers() []monstera.ShardWorkerSpec")
+
+		// One env and one registration serve both placements: where a worker runs is
+		// an option of the registration, and the registration carries it through.
+		require.Contains(t, out, "func With"+core+"ShardWorker(name string, factory "+core+"WorkerFactory, opts ...monstera.WorkerOption)")
+		require.Contains(t, out, "monstera.ApplyWorkerOptions(opts...)")
+		require.Contains(t, out, "Placement: w.Placement")
+		require.Contains(t, out, "ReplicaId: host.ReplicaId()")
+		require.NotContains(t, out, core+"ReplicaWorker", "there is no separate surface for workers on every replica")
 	}
 
 	// The reader goes through the framework's read path and the validating core;
@@ -297,7 +304,9 @@ func TestGeneratedAdaptersAcceptWorkerOptions(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Contains(t, out, "opts ...CoreAAdapterOption")
-	require.Contains(t, out, "workers []CoreAWorkerRegistration")
+	// Fields are aligned by gofmt, so the spacing between name and type varies.
+	require.Regexp(t, `\bworkers\s+\[\]CoreAWorkerRegistration`, out)
+	require.NotContains(t, out, "replicaWorkers")
 	require.Contains(t, out, "for _, opt := range opts {")
 }
 
@@ -312,6 +321,10 @@ func TestGeneratedNonclusteredStubHostsWorkers(t *testing.T) {
 		require.Contains(t, out, "func (s *"+stub+"NonclusteredStub) Start()")
 		require.Contains(t, out, "func (s *"+stub+"NonclusteredStub) Stop()")
 	}
-	require.Contains(t, out, "CoreAWorkers []CoreAWorkerRegistration")
-	require.Contains(t, out, "CoreBWorkers []CoreBWorkerRegistration")
+	for _, core := range []string{"CoreA", "CoreB"} {
+		require.Regexp(t, `\b`+core+`Workers\s+\[\]`+core+`WorkerRegistration`, out)
+	}
+	require.NotContains(t, out, "ReplicaWorkers")
+	// Workers find their replica id there, whatever their placement.
+	require.Contains(t, out, "ReplicaId: adapter.id")
 }

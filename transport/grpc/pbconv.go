@@ -98,6 +98,7 @@ func decodeWorkerStates(in []*monsterapb.WorkerState) []transport.WorkerState {
 			LastError:           w.LastError,
 			Blocked:             w.Blocked,
 			LeakedInstances:     int(w.LeakedInstances),
+			Placement:           w.Placement,
 		}
 		if w.SinceUnixNanos != 0 {
 			out[i].Since = time.Unix(0, w.SinceUnixNanos)
@@ -121,6 +122,7 @@ func encodeWorkerStates(in []transport.WorkerState) []*monsterapb.WorkerState {
 			LastError:           w.LastError,
 			Blocked:             w.Blocked,
 			LeakedInstances:     int32(w.LeakedInstances),
+			Placement:           w.Placement,
 		}
 		if !w.Since.IsZero() {
 			out[i].SinceUnixNanos = w.Since.UnixNano()

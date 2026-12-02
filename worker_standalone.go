@@ -10,10 +10,14 @@ import (
 
 // StandaloneShard describes one shard of a deployment without Raft, for
 // StandaloneWorkers: the single process owns the shard, so it is always led and
-// ACTIVE, and updates are applied in place.
+// ACTIVE, and updates are applied in place. Its one replica is both the leader and
+// every replica, so workers of either placement run there.
 type StandaloneShard struct {
 	// Shard is the shard's id and key bounds.
 	Shard *cluster.Shard
+
+	// ReplicaId is the id of the shard's one replica, as workers see it.
+	ReplicaId string
 
 	// Specs are the workers to run for the shard.
 	Specs []ShardWorkerSpec
@@ -47,6 +51,7 @@ func NewStandaloneWorkers(logger *slog.Logger) *StandaloneWorkers {
 func (w *StandaloneWorkers) Add(s StandaloneShard) {
 	w.runner.Add(shardworker.StandaloneShard{
 		Shard:     s.Shard,
+		ReplicaId: s.ReplicaId,
 		Specs:     workerSpecs(s.Specs),
 		Propose:   s.Propose,
 		ReadLocal: s.ReadLocal,

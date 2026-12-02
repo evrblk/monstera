@@ -6,8 +6,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// workerLabels are the labels shared by every worker metric.
-var workerLabels = []string{"node", "application", "shard", "replica", "worker"}
+// workerLabels are the labels shared by every worker metric. placement is
+// "leader" (one instance per shard) or "replica" (one per replica), so the number
+// of running instances to expect per shard is known from the series itself.
+var workerLabels = []string{"node", "application", "shard", "replica", "worker", "placement"}
 
 var (
 	// workerRunning is 1 while a worker's Run is executing.
@@ -51,8 +53,9 @@ var (
 		Help: "Abandoned shard worker instances that have not returned yet",
 	}, workerLabels)
 
-	// workerStartDuration measures leadership observed to Run called, which is
-	// dominated by the warm-up Barrier.
+	// workerStartDuration measures a worker being wanted to Run called, which is
+	// dominated by the warm-up: the Barrier of a leader, the wait for a follower
+	// replica to catch up.
 	workerStartDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:                            "monstera_worker_start_duration_seconds",
 		Help:                            "Time from a worker being wanted to its Run being called",
@@ -70,8 +73,8 @@ var (
 	}, append(append([]string{}, workerLabels...), "result"))
 
 	// workerHandoffsTotal counts the times a replica handed its leadership to
-	// another one because too many abandoned instances of a worker kept it from
-	// running here (result: ok, error).
+	// another one because too many abandoned instances of a leader worker kept it
+	// from running here (result: ok, error).
 	workerHandoffsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "monstera_worker_leadership_handoffs_total",
 		Help: "Number of times leadership was handed off because a shard worker was blocked by abandoned instances",

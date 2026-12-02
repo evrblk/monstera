@@ -7,9 +7,10 @@ import (
 )
 
 // GenerateWorkers generates, for each core, the typed environment shard workers
-// of that core are built from: the shard, a reader over the core's local state,
-// an updater bound to the shard, and a logger. It also generates the option that
-// registers a worker on the core's adapter and the adapter's side of
+// of that core are built from: the shard, the replica, a reader over the core's
+// local state, an updater bound to the shard, and a logger. It also generates the
+// option that registers a worker on the core's adapter, with its placement (the
+// shard's leader, or every replica), and the adapter's side of
 // monstera.ShardWorkerSource.
 func GenerateWorkers(cfg *MonsteraYaml) (string, error) {
 	f := NewFilePath(cfg.GoCode.OutputPackage)
@@ -38,12 +39,18 @@ func generateWorkerSupport(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 
 	// type <Core>WorkerEnv
 	f.Comment(envName + " is everything a shard worker of " + core.Name + " gets: the shard it runs for,")
-	f.Comment("typed access to the core's local state, and typed proposals through the shard's")
-	f.Comment("own Raft group. It has no client on purpose: it cannot reach another shard.")
+	f.Comment("the replica it runs on, typed access to that replica's local state, and typed")
+	f.Comment("proposals through the shard's own Raft group. It has no client on purpose: it")
+	f.Comment("cannot reach another shard.")
 	f.Comment("A worker that needs more (another Monstera client, an HTTP client) captures it")
 	f.Comment("in the factory function it registers.")
+	f.Comment("A worker that runs on the shard's leader (the default) may propose updates. A worker")
+	f.Comment("registered with monstera.OnEveryReplica only observes its replica, where the local")
+	f.Comment("state trails the leader like any follower read, and every call of its Updater fails")
+	f.Comment("with monstera.ErrWorkerReadOnly.")
 	f.Type().Id(envName).Struct(
 		Id("Shard").Op("*").Qual(clusterPkg, "Shard").Comment("copy: id and key bounds"),
+		Id("ReplicaId").String().Comment("the replica this instance runs on"),
 		Id("Reader").Id(readerApi).Comment("direct, in-process reads of this replica's state"),
 		Id("Updater").Id(updaterApi).Comment("updates proposed through this shard's Raft group"),
 		Id("Logger").Op("*").Qual("log/slog", "Logger"),
@@ -91,9 +98,10 @@ func generateWorkerSupport(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 	f.Type().Id(factoryName).Func().Params(Id("env").Op("*").Id(envName)).Qual(monsteraPkg, "ShardWorker")
 	f.Line()
 
-	f.Comment(registrationName + " is one named worker of " + core.Name + ".")
+	f.Comment(registrationName + " is one named worker of " + core.Name + ", with where it runs.")
 	f.Type().Id(registrationName).Struct(
 		Id("Name").String(),
+		Id("Placement").Qual(monsteraPkg, "WorkerPlacement"),
 		Id("New").Id(factoryName),
 	)
 	f.Line()
@@ -102,18 +110,22 @@ func generateWorkerSupport(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 	f.Type().Id(optionName).Func().Params(Op("*").Id(adapterName))
 	f.Line()
 
-	f.Comment("With" + core.Name + "ShardWorker registers a worker of " + core.Name + " under name: one")
-	f.Comment("instance runs on the leader of every shard of the core, exactly while it leads.")
+	f.Comment("With" + core.Name + "ShardWorker registers a worker of " + core.Name + " under name. By default")
+	f.Comment("one instance runs on the leader of every shard of the core, exactly while it leads;")
+	f.Comment("monstera.OnEveryReplica runs one on every replica instead.")
 	f.Comment("The name identifies the worker in metrics and in NodeConfig.DisabledShardWorkers;")
 	f.Comment("it may be used once per core.")
 	f.Func().Id("With"+core.Name+"ShardWorker").Params(
 		Id("name").String(),
 		Id("factory").Id(factoryName),
+		Id("opts").Op("...").Qual(monsteraPkg, "WorkerOption"),
 	).Id(optionName).Block(
+		Id("settings").Op(":=").Qual(monsteraPkg, "ApplyWorkerOptions").Call(Id("opts").Op("...")),
 		Return(Func().Params(Id("a").Op("*").Id(adapterName)).Block(
 			Id("a").Dot("workers").Op("=").Append(Id("a").Dot("workers"), Id(registrationName).Values(Dict{
-				Id("Name"): Id("name"),
-				Id("New"):  Id("factory"),
+				Id("Name"):      Id("name"),
+				Id("Placement"): Id("settings").Dot("Placement"),
+				Id("New"):       Id("factory"),
 			})),
 		)),
 	)
@@ -128,7 +140,8 @@ func generateWorkerSupport(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 		Id("specs").Op(":=").Make(Index().Qual(monsteraPkg, "ShardWorkerSpec"), Len(Id("a").Dot("workers"))),
 		For(List(Id("i"), Id("w")).Op(":=").Range().Id("a").Dot("workers")).Block(
 			Id("specs").Index(Id("i")).Op("=").Qual(monsteraPkg, "ShardWorkerSpec").Values(Dict{
-				Id("Name"): Id("w").Dot("Name"),
+				Id("Name"):      Id("w").Dot("Name"),
+				Id("Placement"): Id("w").Dot("Placement"),
 				Id("New"): Func().Params(Id("host").Qual(monsteraPkg, "WorkerHost")).Qual(monsteraPkg, "ShardWorker").Block(
 					Return(Id("w").Dot("New").Call(Id("a").Dot("newWorkerEnv").Call(Id("host")))),
 				),
@@ -143,7 +156,8 @@ func generateWorkerSupport(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 		Id("host").Qual(monsteraPkg, "WorkerHost"),
 	).Op("*").Id(envName).Block(
 		Return(Op("&").Id(envName).Values(Dict{
-			Id("Shard"): Id("host").Dot("Shard").Call(),
+			Id("Shard"):     Id("host").Dot("Shard").Call(),
+			Id("ReplicaId"): Id("host").Dot("ReplicaId").Call(),
 			Id("Reader"): Op("&").Id(readerImpl).Values(Dict{
 				Id("host"): Id("host"),
 				// The validating wrapper runs Validate() on every request, as the

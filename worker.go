@@ -21,13 +21,21 @@ var (
 	// leader of its shard.
 	ErrNotLeader = shardworker.ErrNotLeader
 
+	// ErrWorkerReadOnly is returned by WorkerHost.Propose to a worker that runs on
+	// every replica (PlacementEveryReplica). Such a worker only observes its
+	// replica; a worker that changes the shard's state runs on the leader. It is
+	// returned on every replica, the leader's included, so a mistake shows up in
+	// the first test and not only on followers.
+	ErrWorkerReadOnly = shardworker.ErrWorkerReadOnly
+
 	// ErrReplicaFatal is returned by WorkerHost.ReadLocal when the core failed
 	// the read with an internal error or a panic. The replica shuts itself down,
 	// exactly as it does for a client read, and the worker is not restarted.
 	ErrReplicaFatal = shardworker.ErrReplicaFatal
 )
 
-// ShardWorker is background work for one shard, run on the shard's Raft leader.
+// ShardWorker is background work for one shard. By default it runs on the
+// shard's Raft leader; see WorkerPlacement for the alternative.
 //
 // A worker is outside the replicated state machine: it is not replayed, holds
 // no authoritative state, and may use the wall clock, randomness and external
@@ -37,8 +45,8 @@ var (
 // (see docs/core-implementation.md).
 type ShardWorker interface {
 	// Run blocks until ctx is cancelled. ctx is cancelled when the replica stops
-	// leading, the shard leaves ACTIVE, the replica is removed or the node stops;
-	// context.Cause(ctx) is a StopCause saying which.
+	// leading (a leader worker only), the shard leaves ACTIVE, the replica is
+	// removed or the node stops; context.Cause(ctx) is a StopCause saying which.
 	// Run must return promptly after that. Returning before ctx is cancelled,
 	// with or without an error, counts as a failure and the worker is restarted
 	// with backoff.
@@ -53,10 +61,12 @@ type ShardWorker interface {
 type StopCause = shardworker.StopCause
 
 const (
-	// StopLeadershipLost means the replica's Raft state left Leader.
+	// StopLeadershipLost means the replica's Raft state left Leader. Only a leader
+	// worker is stopped for it.
 	StopLeadershipLost = shardworker.StopLeadershipLost
 	// StopTermChanged means the replica is leader again (or still) but in a later
-	// term than the one the worker started in.
+	// term than the one the worker started in. Only a leader worker is stopped for
+	// it.
 	StopTermChanged = shardworker.StopTermChanged
 	// StopShardInactive means the shard's phase is not ACTIVE (splitting,
 	// activating, inactive) or the shard is frozen by a split cutoff.
@@ -66,7 +76,7 @@ const (
 	// StopReplicaRemoved means the replica is being removed from the node.
 	StopReplicaRemoved = shardworker.StopReplicaRemoved
 	// StopReplicaFailed means a core read panicked and the replica shut itself
-	// down.
+	// down (or, for a worker on every replica, that the replica's Raft stopped).
 	StopReplicaFailed = shardworker.StopReplicaFailed
 	// StopStalled means the worker reported no progress for WorkerStallTimeout.
 	StopStalled = shardworker.StopStalled
@@ -80,6 +90,10 @@ type WorkerHost interface {
 	// Shard returns a copy of the shard this worker runs for: its id and its
 	// immutable key bounds. State is ACTIVE while the worker runs.
 	Shard() *cluster.Shard
+
+	// ReplicaId returns the id of the replica this instance runs on. A worker on
+	// every replica uses it to name what it does outside the shard per replica.
+	ReplicaId() string
 
 	// Logger returns the logger for this worker instance, tagged with the
 	// replica and worker name. It is the node's diagnostic log, not the core
@@ -108,6 +122,9 @@ type WorkerHost interface {
 	// the term the worker started in. If ctx ends (or the instance is stopped)
 	// while the update is in flight its outcome is unknown, as for any client
 	// update. hasKey is false for shard-wide, unsharded updates.
+	//
+	// A worker that runs on every replica (PlacementEveryReplica) cannot propose:
+	// Propose returns ErrWorkerReadOnly.
 	Propose(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error)
 
 	// Progress records that the worker is alive and making progress. A worker that
@@ -117,12 +134,71 @@ type WorkerHost interface {
 	Progress()
 }
 
+// WorkerPlacement says on which replicas of a shard a worker runs.
+type WorkerPlacement int
+
+const (
+	// PlacementLeader runs one instance per shard, on the shard's Raft leader,
+	// exactly while it leads. The instance starts after a Raft barrier, is pinned
+	// to the leader's term, and is the only kind of worker that changes the shard:
+	// its updates go through a gate that rejects them after leadership moves. It
+	// is the zero value.
+	PlacementLeader WorkerPlacement = iota
+
+	// PlacementEveryReplica runs one instance on every serving replica of the
+	// shard, whether it leads or not, for as long as the shard is ACTIVE. It does
+	// not follow leadership: a failover starts and stops nothing. A follower's
+	// instance starts once the replica has heard from a leader and applied
+	// everything it knows to be committed. Such a worker only observes: it reads
+	// its replica's local state, which on a follower trails the leader like any
+	// follower read, and Propose returns ErrWorkerReadOnly.
+	PlacementEveryReplica
+)
+
+// WorkerOption configures how a shard worker is registered with a core. Generated
+// registration functions take them after the worker's factory.
+type WorkerOption func(*WorkerSettings)
+
+// WorkerSettings is what a list of WorkerOptions amounts to.
+type WorkerSettings struct {
+	// Placement says on which replicas of the shard the worker runs.
+	Placement WorkerPlacement
+}
+
+// ApplyWorkerOptions folds opts, in order, over the defaults: a worker with no
+// options runs on the shard's leader. It is used by generated code.
+func ApplyWorkerOptions(opts ...WorkerOption) WorkerSettings {
+	var settings WorkerSettings
+	for _, opt := range opts {
+		opt(&settings)
+	}
+	return settings
+}
+
+// OnLeader runs the worker on the shard's Raft leader only (PlacementLeader). It is
+// the default, so it is only needed to say so explicitly or to override an earlier
+// option.
+func OnLeader() WorkerOption {
+	return func(s *WorkerSettings) { s.Placement = PlacementLeader }
+}
+
+// OnEveryReplica runs the worker on every replica of the shard, leader or not
+// (PlacementEveryReplica). Such a worker only observes: its updater fails with
+// ErrWorkerReadOnly, which ends a worker built on RunEvery.
+func OnEveryReplica() WorkerOption {
+	return func(s *WorkerSettings) { s.Placement = PlacementEveryReplica }
+}
+
 // ShardWorkerSpec registers one named worker of a core.
 type ShardWorkerSpec struct {
-	// Name identifies the worker within its core: it names the worker in metrics,
-	// and in NodeConfig.DisabledShardWorkers.
+	// Name identifies the worker within its core, across both placements: it names
+	// the worker in metrics, and in NodeConfig.DisabledShardWorkers.
 	// It must be non-empty and contain only letters, digits, '_' and '-'.
 	Name string
+
+	// Placement says on which replicas of the shard the worker runs. The zero
+	// value is PlacementLeader.
+	Placement WorkerPlacement
 
 	// New builds a fresh worker instance. It is called on the supervisor
 	// goroutine at every worker start, after the node is ready, so it must be
@@ -133,7 +209,8 @@ type ShardWorkerSpec struct {
 
 // ShardWorkerSource is implemented by an ApplicationCore (usually its generated
 // adapter) that has background workers. The node runs one supervisor per
-// returned worker on every replica of the core.
+// returned worker on every replica of the core; the worker's placement decides on
+// which of them an instance runs.
 type ShardWorkerSource interface {
 	ShardWorkers() []ShardWorkerSpec
 }
@@ -145,8 +222,11 @@ type ShardWorkerSource interface {
 // interval (±10 % jitter) after the previous one ended. The first tick is
 // delayed by a random duration in [0, interval) so a node that gains many
 // leaderships at once does not run all their first ticks at once. An error from
-// fn is logged and counted and the loop continues; RunEvery marks progress at
-// the start and the end of every tick, and is idle in between, so a tick that
+// fn is logged and counted and the loop continues, except ErrWorkerReadOnly: a
+// worker that runs on every replica and tries to write is misplaced, no retry can
+// help, and a failing tick would make it look alive, so the worker ends with the
+// error and is restarted with backoff, which every metric and replica state
+// shows. RunEvery marks progress at the start and the end of every tick, and is idle in between, so a tick that
 // hangs is caught by stall detection (keep WorkerStallTimeout above the tick
 // timeout), a tick that fails quickly is not, and a long interval is never
 // mistaken for a stall.
@@ -165,11 +245,24 @@ var (
 	_ WorkerHost         = shardworker.Host(nil)
 )
 
+// workerPlacement converts a public placement for the machinery. An unknown value
+// stays unknown, so that validation rejects it.
+func workerPlacement(p WorkerPlacement) shardworker.Placement {
+	switch p {
+	case PlacementLeader:
+		return shardworker.PlacementLeader
+	case PlacementEveryReplica:
+		return shardworker.PlacementEveryReplica
+	default:
+		return shardworker.Placement(-1)
+	}
+}
+
 // workerSpecs converts a core's worker registrations for the machinery.
 func workerSpecs(specs []ShardWorkerSpec) []shardworker.Spec {
 	out := make([]shardworker.Spec, len(specs))
 	for i, spec := range specs {
-		out[i] = shardworker.Spec{Name: spec.Name}
+		out[i] = shardworker.Spec{Name: spec.Name, Placement: workerPlacement(spec.Placement)}
 		if spec.New != nil {
 			factory := spec.New
 			out[i].New = func(host shardworker.Host) shardworker.Worker { return factory(host) }

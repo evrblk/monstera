@@ -355,6 +355,10 @@ coreapis.NewGrackleLocksCoreAdapter(/* ... */, locks.NewCore(/* ... */),
     coreapis.WithGrackleLocksShardWorker("gc", locks.NewGCWorker))
 ```
 
+A worker that only observes its replica (refreshing something node-local, exporting the replica's view) can run on
+every replica instead of the leader, registered with the `monstera.OnEveryReplica()` option; its updater fails and it
+cannot change the shard (see [Where a worker runs](/docs/shard-workers.md#where-a-worker-runs)).
+
 Work that needs a cluster-wide view (one scheduler per application rather than per shard) cannot be a shard worker.
 It is a stateless external worker that calls the cluster through a client:
 

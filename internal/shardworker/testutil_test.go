@@ -33,6 +33,11 @@ type fakeBackend struct {
 	barrierFn func(ctx context.Context) error
 	barriers  atomic.Int32
 
+	// caughtUp is what CaughtUp reports for a replica that does not lead;
+	// caughtUpCalls counts the questions asked.
+	caughtUp      atomic.Bool
+	caughtUpCalls atomic.Int32
+
 	// enqueuedPhases records the phase each enqueued update was routed under.
 	enqueueMu       sync.Mutex
 	enqueuedPhases  []cluster.ShardState
@@ -111,6 +116,11 @@ func (b *fakeBackend) Barrier(ctx context.Context, EnqueueTimeout time.Duration)
 		return raft.ErrNotLeader
 	}
 	return nil
+}
+
+func (b *fakeBackend) CaughtUp() bool {
+	b.caughtUpCalls.Add(1)
+	return b.caughtUp.Load()
 }
 
 func (b *fakeBackend) EnqueueUpdate(phase cluster.ShardState, request []byte, shardKey cluster.ShardKey, hasShardKey bool, EnqueueTimeout time.Duration) UpdateWaiter {
@@ -201,13 +211,20 @@ type startedWorker struct {
 	ctx context.Context
 }
 
-// newTestSet builds and starts a worker set with one worker named "w" whose Run
-// is run, reporting each started instance on the returned channel.
+// newTestSet builds and starts a leader worker set with one worker named "w"
+// whose Run is run, reporting each started instance on the returned channel.
 func newTestSet(t *testing.T, be *fakeBackend, rt *testRuntime, run func(ctx context.Context, host Host) error) (*Set, <-chan startedWorker) {
+	t.Helper()
+	return newTestSetPlaced(t, be, rt, PlacementLeader, run)
+}
+
+// newTestSetPlaced is newTestSet for a worker with the given placement.
+func newTestSetPlaced(t *testing.T, be *fakeBackend, rt *testRuntime, placement Placement, run func(ctx context.Context, host Host) error) (*Set, <-chan startedWorker) {
 	t.Helper()
 	started := make(chan startedWorker, 64)
 	spec := Spec{
-		Name: "w",
+		Name:      "w",
+		Placement: placement,
 		New: func(host Host) Worker {
 			return testWorker(func(ctx context.Context) error {
 				started <- startedWorker{host: host, ctx: ctx}

@@ -17,6 +17,7 @@ func TestWorkerContractIsTheMachinerys(t *testing.T) {
 	require.ErrorIs(t, ErrWorkerHalted, shardworker.ErrWorkerHalted)
 	require.ErrorIs(t, ErrNotLeader, shardworker.ErrNotLeader)
 	require.ErrorIs(t, ErrReplicaFatal, shardworker.ErrReplicaFatal)
+	require.ErrorIs(t, ErrWorkerReadOnly, shardworker.ErrWorkerReadOnly)
 	require.ErrorIs(t, errShardFrozen, shardworker.ErrShardFrozen)
 
 	// A context cancelled with the machinery's cause is read back through the
@@ -42,4 +43,43 @@ func TestWorkerSpecConversion(t *testing.T) {
 	require.Nil(t, converted[1].New)
 	require.Error(t, shardworker.ValidateSpecs(converted))
 	require.NoError(t, shardworker.ValidateSpecs(converted[:1]))
+}
+
+// A worker's placement survives the conversion, the zero value is the leader
+// placement, and a value nobody defined is rejected by validation instead of
+// running as one of the known placements.
+func TestWorkerPlacementConversion(t *testing.T) {
+	factory := func(WorkerHost) ShardWorker { return nil }
+	converted := workerSpecs([]ShardWorkerSpec{
+		{Name: "default", New: factory},
+		{Name: "leader", Placement: PlacementLeader, New: factory},
+		{Name: "everywhere", Placement: PlacementEveryReplica, New: factory},
+	})
+	require.Equal(t, shardworker.PlacementLeader, converted[0].Placement)
+	require.Equal(t, shardworker.PlacementLeader, converted[1].Placement)
+	require.Equal(t, shardworker.PlacementEveryReplica, converted[2].Placement)
+	require.NoError(t, shardworker.ValidateSpecs(converted))
+
+	bad := workerSpecs([]ShardWorkerSpec{{Name: "bad", Placement: WorkerPlacement(42), New: factory}})
+	require.Error(t, shardworker.ValidateSpecs(bad))
+}
+
+// Worker names are unique per core across both placements.
+func TestWorkerNamesAreUniqueAcrossPlacements(t *testing.T) {
+	factory := func(WorkerHost) ShardWorker { return nil }
+	err := shardworker.ValidateSpecs(workerSpecs([]ShardWorkerSpec{
+		{Name: "same", Placement: PlacementLeader, New: factory},
+		{Name: "same", Placement: PlacementEveryReplica, New: factory},
+	}))
+	require.Error(t, err)
+}
+
+// A worker is on the leader unless an option says otherwise, and the last option
+// wins.
+func TestWorkerOptions(t *testing.T) {
+	require.Equal(t, PlacementLeader, ApplyWorkerOptions().Placement)
+	require.Equal(t, PlacementLeader, ApplyWorkerOptions(OnLeader()).Placement)
+	require.Equal(t, PlacementEveryReplica, ApplyWorkerOptions(OnEveryReplica()).Placement)
+	require.Equal(t, PlacementLeader, ApplyWorkerOptions(OnEveryReplica(), OnLeader()).Placement)
+	require.Equal(t, PlacementEveryReplica, ApplyWorkerOptions(OnLeader(), OnEveryReplica()).Placement)
 }

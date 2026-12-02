@@ -118,6 +118,8 @@ message WorkerState {
   // instances that have not returned yet.
   bool blocked = 8;
   int32 leaked_instances = 9;
+  // Where the worker runs: "leader" or "replica".
+  string placement = 10;
 }
 
 message RaftStats {

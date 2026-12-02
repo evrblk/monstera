@@ -16,8 +16,9 @@ import (
 	"github.com/evrblk/monstera/transport/grpc"
 )
 
-// workerCores builds in-memory playground cores that run a counter worker, and
-// remembers each replica's core so a test can read the counter it holds.
+// workerCores builds in-memory playground cores that run a counter worker (on the
+// leader) and an observer worker (on every replica), and remembers each replica's
+// core so a test can read the counter it holds.
 type workerCores struct {
 	mu    sync.Mutex
 	cores map[string]*testcore.InMemoryPlaygroundCore
@@ -35,7 +36,9 @@ func (w *workerCores) descriptors() monstera.ApplicationCoreDescriptors {
 				}
 				w.cores[replica.Id] = core
 				w.mu.Unlock()
-				return testcore.WithWorkers(core, testcore.CounterSpec("counter", core, 40*time.Millisecond))
+				return testcore.WithWorkers(core,
+					testcore.CounterSpec("counter", core, 40*time.Millisecond),
+					testcore.ObserverSpec("observer", core, 40*time.Millisecond, nil))
 			},
 		},
 	}
@@ -65,6 +68,12 @@ func workerNodeConfig() monstera.NodeConfig {
 // runningCounterReplicas returns the replicas among ids whose counter worker is
 // running, and the replicas among ids that report any worker at all.
 func runningCounterReplicas(admin *grpc.AdminClient, addrs []string, ids map[string]bool) (running, reporting []string) {
+	return runningWorkerReplicas(admin, addrs, ids, "counter")
+}
+
+// runningWorkerReplicas returns the replicas among ids whose worker called name is
+// running, and the replicas among ids that report any worker at all.
+func runningWorkerReplicas(admin *grpc.AdminClient, addrs []string, ids map[string]bool, name string) (running, reporting []string) {
 	for _, addr := range addrs {
 		states, err := testutils.ListReplicaStates(admin, addr)
 		if err != nil {
@@ -78,7 +87,7 @@ func runningCounterReplicas(admin *grpc.AdminClient, addrs []string, ids map[str
 				reporting = append(reporting, id)
 			}
 			for _, w := range s.Workers {
-				if w.Name == "counter" && w.Running {
+				if w.Name == name && w.Running {
 					running = append(running, id)
 				}
 			}
@@ -103,7 +112,8 @@ func replicaIdSet(shardIds ...string) map[string]bool {
 // SPLITTING (so no worker proposal is ever stamped for the split), the dormant
 // children run no worker while they seed, and once the flip promotes the
 // children each runs exactly one worker on its leader while the retired parent
-// runs none.
+// runs none. A replica worker follows the same phases on every replica instead of
+// on the leader only.
 func TestSplitStopsParentWorkerAndStartsChildWorkers(t *testing.T) {
 	var addrs [3]string
 	copy(addrs[:], testutils.FreeAddrs(t, 3))
@@ -142,12 +152,21 @@ func TestSplitStopsParentWorkerAndStartsChildWorkers(t *testing.T) {
 	require.Eventually(t, func() bool { return cores.counter(leaderId, parent) >= start+3 },
 		15*time.Second, 20*time.Millisecond, "the parent's worker does not make progress")
 
-	// Declare the split: the parent's worker stops everywhere and stays stopped.
+	// The parent's replica worker runs on every one of its replicas, the leader's
+	// included.
+	require.Eventually(t, func() bool {
+		running, _ := runningWorkerReplicas(admin, addrs[:], parentIds, "observer")
+		return len(running) == len(parentIds)
+	}, 30*time.Second, 50*time.Millisecond, "the parent's observer never ran on every replica")
+
+	// Declare the split: the parent's workers, of both kinds, stop everywhere and
+	// stay stopped.
 	testutils.PushConfig(t, admin, addrs[:], splitTestConfig(addrs, 2))
 	require.Eventually(t, func() bool {
 		running, _ := runningCounterReplicas(admin, addrs[:], parentIds)
-		return len(running) == 0
-	}, 10*time.Second, 20*time.Millisecond, "the parent's worker kept running while SPLITTING")
+		observers, _ := runningWorkerReplicas(admin, addrs[:], parentIds, "observer")
+		return len(running) == 0 && len(observers) == 0
+	}, 10*time.Second, 20*time.Millisecond, "the parent's workers kept running while SPLITTING")
 
 	// The dormant children are being seeded: no worker, and not even a worker
 	// entry, exists for them yet.
@@ -161,6 +180,8 @@ func TestSplitStopsParentWorkerAndStartsChildWorkers(t *testing.T) {
 	time.Sleep(time.Second)
 	running, _ = runningCounterReplicas(admin, addrs[:], parentIds)
 	require.Empty(t, running, "a config bump must not restart the parent's worker")
+	observers, _ := runningWorkerReplicas(admin, addrs[:], parentIds, "observer")
+	require.Empty(t, observers, "a config bump must not restart the parent's replica worker")
 	require.Equal(t, frozenAt, cores.counter(leaderId, parent), "the parent's counter moved while it was SPLITTING")
 
 	// Seeding only reports progress as parent entries are copied, so an idle
@@ -190,9 +211,17 @@ func TestSplitStopsParentWorkerAndStartsChildWorkers(t *testing.T) {
 		before := cores.counter(runningChild, shard)
 		require.Eventually(t, func() bool { return cores.counter(runningChild, shard) >= before+3 },
 			15*time.Second, 20*time.Millisecond, "child %s's worker does not make progress", child)
+
+		// Each child's replica worker runs on every replica of the child.
+		require.Eventually(t, func() bool {
+			observers, _ := runningWorkerReplicas(admin, addrs[:], childSet, "observer")
+			return len(observers) == len(childSet)
+		}, 45*time.Second, 50*time.Millisecond, fmt.Sprintf("child %s's observer never ran on every replica", child))
 	}
 
 	// The retired parent runs nothing.
 	running, _ = runningCounterReplicas(admin, addrs[:], parentIds)
 	require.Empty(t, running)
+	observers, _ = runningWorkerReplicas(admin, addrs[:], parentIds, "observer")
+	require.Empty(t, observers)
 }

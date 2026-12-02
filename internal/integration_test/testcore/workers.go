@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/evrblk/monstera"
@@ -81,6 +82,124 @@ func CounterSpec(name string, core *InMemoryPlaygroundCore, interval time.Durati
 		New: func(host monstera.WorkerHost) monstera.ShardWorker {
 			return monstera.RunEvery(interval, 5*time.Second, func(ctx context.Context) error {
 				return CounterTick(ctx, host, core)
+			})
+		},
+	}
+}
+
+// ObserveCounter reads the shard's counter row from the replica's local core
+// through the host, as a worker does, and returns its value (0 if never written).
+func ObserveCounter(host monstera.WorkerHost, core *InMemoryPlaygroundCore) (int, error) {
+	shard := host.Shard()
+	key := KeyInShard(shard.LowerKey(), shard.UpperKey())
+
+	var current string
+	err := host.ReadLocal(func(log *slog.Logger) error {
+		resp, err := core.Read(createKeyBytes(key), log)
+		if err != nil {
+			return err
+		}
+		current = string(resp.Data)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	n, _ := strconv.Atoi(current)
+	return n, nil
+}
+
+// ObserverRecord collects what the observer workers of a test saw, by replica id.
+// The observers record into a nil record without effect; a test reads from a
+// record it created.
+type ObserverRecord struct {
+	mu     sync.Mutex
+	starts map[string]int
+	firsts map[string][]int
+	lasts  map[string]int
+	reads  map[string]int
+}
+
+// NewObserverRecord returns an empty record.
+func NewObserverRecord() *ObserverRecord {
+	return &ObserverRecord{
+		starts: map[string]int{},
+		firsts: map[string][]int{},
+		lasts:  map[string]int{},
+		reads:  map[string]int{},
+	}
+}
+
+func (r *ObserverRecord) started(replicaId string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starts[replicaId]++
+}
+
+func (r *ObserverRecord) observed(replicaId string, value int, first bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if first {
+		r.firsts[replicaId] = append(r.firsts[replicaId], value)
+	}
+	r.lasts[replicaId] = value
+	r.reads[replicaId]++
+}
+
+// Starts is how many instances were built for the replica.
+func (r *ObserverRecord) Starts(replicaId string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts[replicaId]
+}
+
+// FirstReads is the value each instance of the replica saw on its first read, in
+// start order.
+func (r *ObserverRecord) FirstReads(replicaId string) []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int(nil), r.firsts[replicaId]...)
+}
+
+// Last is the value the replica's observer saw on its latest read.
+func (r *ObserverRecord) Last(replicaId string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lasts[replicaId]
+}
+
+// Reads is how many reads the replica's observers completed.
+func (r *ObserverRecord) Reads(replicaId string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reads[replicaId]
+}
+
+// ObserverSpec registers a read-only worker called name that runs on every
+// replica and reads the shard's counter row from the replica's local core every
+// interval, recording what it saw in rec (which may be nil).
+func ObserverSpec(name string, core *InMemoryPlaygroundCore, interval time.Duration, rec *ObserverRecord) monstera.ShardWorkerSpec {
+	return monstera.ShardWorkerSpec{
+		Name:      name,
+		Placement: monstera.PlacementEveryReplica,
+		New: func(host monstera.WorkerHost) monstera.ShardWorker {
+			replicaId := host.ReplicaId()
+			rec.started(replicaId)
+			first := true
+			return monstera.RunEvery(interval, 5*time.Second, func(ctx context.Context) error {
+				value, err := ObserveCounter(host, core)
+				if err != nil {
+					return err
+				}
+				rec.observed(replicaId, value, first)
+				first = false
+				return nil
 			})
 		},
 	}

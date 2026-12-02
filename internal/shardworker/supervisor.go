@@ -48,6 +48,10 @@ type Backend interface {
 	// Barrier appends a Raft barrier and waits (bounded by ctx) until everything
 	// committed before it is applied.
 	Barrier(ctx context.Context, enqueueTimeout time.Duration) error
+	// CaughtUp reports whether a replica that does not lead has heard from a leader
+	// and applied everything it knows to be committed. It may be expensive, so the
+	// supervisor calls it only while a worker is waiting to start.
+	CaughtUp() bool
 	LoadPhase() cluster.ShardState
 	Frozen() bool
 	IsRemoved() bool
@@ -152,7 +156,8 @@ type Set struct {
 }
 
 // ValidateSpecs checks a core's worker registrations: names must be valid
-// and unique and every worker needs a factory. A replica validates before it
+// and unique across placements, every worker needs a factory and a known
+// placement. A replica validates before it
 // builds anything, so a bad registration fails the config apply instead of
 // leaving a half-built replica behind.
 func ValidateSpecs(specs []Spec) error {
@@ -166,6 +171,9 @@ func ValidateSpecs(specs []Spec) error {
 		}
 		if spec.New == nil {
 			return fmt.Errorf("monstera: shard worker %q has no factory", spec.Name)
+		}
+		if spec.Placement != PlacementLeader && spec.Placement != PlacementEveryReplica {
+			return fmt.Errorf("monstera: shard worker %q has an unknown placement %d", spec.Name, int(spec.Placement))
 		}
 		seen[spec.Name] = struct{}{}
 	}
@@ -204,7 +212,7 @@ func NewSet(be Backend, coreName string, shard *cluster.Shard, specs []Spec, rt 
 			be:       be,
 			rt:       rt,
 			cfg:      &rt.Config,
-			labels:   []string{ids.Node, ids.Application, ids.Shard, ids.Replica, spec.Name},
+			labels:   []string{ids.Node, ids.Application, ids.Shard, ids.Replica, spec.Name, spec.Placement.String()},
 			wake:     make(chan struct{}, 1),
 			logger: rt.Logger.With(
 				"application", ids.Application, "shard", ids.Shard, "replica", ids.Replica, "worker", spec.Name),
@@ -435,6 +443,7 @@ func (s *workerSupervisor) state() transport.WorkerState {
 		LastError:           s.status.lastError,
 		Blocked:             s.blocked,
 		LeakedInstances:     s.leaked,
+		Placement:           s.spec.Placement.String(),
 	}
 }
 
@@ -500,8 +509,9 @@ func (s *workerSupervisor) publishProgress(inst *workerInstance, at time.Time) {
 }
 
 // wantCause reports why the worker must not run right now, or "" if it should.
-// When running is true, startTerm is the term the running instance started in.
-// The checks are ordered from the most to the least specific reason.
+// When running is true, startTerm is the term the running instance started in
+// (it is unused for a worker that runs on every replica, which does not follow
+// leadership). The checks are ordered from the most to the least specific reason.
 func (s *workerSupervisor) wantCause(running bool, startTerm uint64) StopCause {
 	if ctx := s.ws.ctx; ctx.Err() != nil {
 		if cause, ok := context.Cause(ctx).(StopCause); ok {
@@ -520,6 +530,14 @@ func (s *workerSupervisor) wantCause(running bool, startTerm uint64) StopCause {
 	}
 	if s.be.LoadPhase() != cluster.ShardState_SHARD_STATE_ACTIVE || s.be.Frozen() {
 		return StopShardInactive
+	}
+	if s.spec.Placement == PlacementEveryReplica {
+		// A worker on every replica runs through leadership changes: only a replica
+		// whose Raft stopped (a fatal core error) has no use for it.
+		if s.be.RaftState() == raft.Shutdown {
+			return StopReplicaFailed
+		}
+		return ""
 	}
 	// State is read before the term: a leader that is re-elected in between
 	// shows a later term, never an older one.
@@ -661,9 +679,11 @@ func (s *workerSupervisor) countExit(reason string) {
 }
 
 // awaitStartable blocks until the worker should run and may (the leak cap is not
-// reached), returning false on shutdown. At the cap the worker is blocked: this
-// replica leads but cannot run it, so nothing would run it anywhere; it hands
-// leadership to another replica instead.
+// reached), returning false on shutdown. At the cap the worker is blocked. For a
+// leader worker this replica leads but cannot run it, so nothing would run it
+// anywhere, and it hands leadership to another replica instead. A worker on every
+// replica is only missing from this replica, and moving leadership would not
+// bring it back, so it is just reported as blocked.
 func (s *workerSupervisor) awaitStartable() bool {
 	capWarned := false
 	for {
@@ -684,7 +704,9 @@ func (s *workerSupervisor) awaitStartable() bool {
 				capWarned = true
 				s.logger.Error("shard worker is wanted but not started: too many abandoned instances are still running", "leaked", leaked)
 			}
-			s.handOffLeadership(leaked)
+			if s.spec.Placement == PlacementLeader {
+				s.handOffLeadership(leaked)
+			}
 		} else {
 			s.setBlocked(false)
 			capWarned = false
@@ -727,33 +749,12 @@ func (s *workerSupervisor) handOffLeadership(leaked int) {
 }
 
 // start warms the replica up and starts a worker instance. It returns (nil, nil)
-// when leadership or the config moved while warming up, and an error when the
-// barrier or the factory failed.
+// when leadership, the config or shutdown moved while warming up, and an error
+// when the barrier or the factory failed.
 func (s *workerSupervisor) start(wantSince time.Time) (*workerInstance, error) {
-	if s.be.RaftState() != raft.Leader {
-		return nil, nil
-	}
-	term0 := s.be.RaftTerm()
-
-	// The barrier guarantees every entry committed before this leader's term is
-	// applied, so the worker's first local read is not older than the log. hraft's
-	// timeout bounds only enqueueing, so the wait is bounded here.
-	bctx, cancel := context.WithTimeout(s.ws.ctx, s.cfg.BarrierTimeout)
-	err := s.be.Barrier(bctx, s.cfg.EnqueueTimeout)
-	cancel()
-	if err != nil {
-		if s.ws.ctx.Err() != nil || errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("warm-up barrier: %w", err)
-	}
-
-	// The barrier was appended in some term between the two reads; equal terms
-	// mean one uninterrupted leadership.
-	state := s.be.RaftState()
-	term1 := s.be.RaftTerm()
-	if state != raft.Leader || term1 != term0 {
-		return nil, nil
+	term0, ok, err := s.warmUp()
+	if err != nil || !ok {
+		return nil, err
 	}
 	if s.wantCause(false, 0) != "" {
 		return nil, nil
@@ -770,13 +771,81 @@ func (s *workerSupervisor) start(wantSince time.Time) (*workerInstance, error) {
 	}
 
 	workerStartDuration.WithLabelValues(s.labels...).Observe(s.now().Sub(wantSince).Seconds())
-	s.logger.Info("shard worker started", "term", term0)
+	if s.spec.Placement == PlacementLeader {
+		s.logger.Info("shard worker started", "term", term0)
+	} else {
+		s.logger.Info("shard worker started")
+	}
 	s.mu.Lock()
 	s.current = inst
 	s.mu.Unlock()
 	s.setRunning(true)
 	go s.runInstance(inst, w)
 	return inst, nil
+}
+
+// warmUp prepares the replica for a new instance and returns the term the
+// instance is pinned to (always 0 for a worker on every replica, which is not
+// tied to a term). ok is false when leadership, the config or shutdown moved while
+// warming up and the supervisor must re-evaluate.
+func (s *workerSupervisor) warmUp() (term uint64, ok bool, err error) {
+	if s.spec.Placement == PlacementEveryReplica {
+		return s.warmUpReplica()
+	}
+	return s.warmUpLeader()
+}
+
+// warmUpLeader appends a Raft barrier, which guarantees every entry committed
+// before this leader's term is applied, so the worker's first local read is not
+// older than the log. hraft's timeout bounds only enqueueing, so the wait is
+// bounded here.
+func (s *workerSupervisor) warmUpLeader() (uint64, bool, error) {
+	if s.be.RaftState() != raft.Leader {
+		return 0, false, nil
+	}
+	term0 := s.be.RaftTerm()
+
+	bctx, cancel := context.WithTimeout(s.ws.ctx, s.cfg.BarrierTimeout)
+	err := s.be.Barrier(bctx, s.cfg.EnqueueTimeout)
+	cancel()
+	if err != nil {
+		if s.ws.ctx.Err() != nil || errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("warm-up barrier: %w", err)
+	}
+
+	// The barrier was appended in some term between the two reads; equal terms
+	// mean one uninterrupted leadership.
+	state := s.be.RaftState()
+	term1 := s.be.RaftTerm()
+	if state != raft.Leader || term1 != term0 {
+		return 0, false, nil
+	}
+	return term0, true, nil
+}
+
+// warmUpReplica readies a replica for a worker that runs on every replica. A
+// replica that leads pays the barrier. One that does not waits, at the poll rate,
+// until it has heard from a leader and applied everything it knows to be
+// committed, so the worker's first local read is not from an empty or half
+// restored state. It is not repeated later: the worker treats its local view as a
+// hint, as any follower read does.
+func (s *workerSupervisor) warmUpReplica() (uint64, bool, error) {
+	if s.be.RaftState() == raft.Leader {
+		_, ok, err := s.warmUpLeader()
+		return 0, ok, err
+	}
+	for !s.be.CaughtUp() {
+		// Leadership gained while waiting means the barrier path now applies.
+		if s.wantCause(false, 0) != "" || s.be.RaftState() == raft.Leader {
+			return 0, false, nil
+		}
+		if !s.idleWait() {
+			return 0, false, nil
+		}
+	}
+	return 0, true, nil
 }
 
 // factoryError is a failure of the worker factory itself. reason is the exit
@@ -1030,6 +1099,8 @@ func (h *workerHost) Shard() *cluster.Shard {
 	return proto.Clone(h.shard).(*cluster.Shard)
 }
 
+func (h *workerHost) ReplicaId() string { return h.inst.sup.ws.ids.Replica }
+
 func (h *workerHost) Logger() *slog.Logger { return h.logger }
 
 func (h *workerHost) Progress() { h.inst.markProgress() }
@@ -1054,6 +1125,13 @@ func (h *workerHost) ReadLocal(fn func(log *slog.Logger) error) error {
 func (h *workerHost) Propose(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error) {
 	inst := h.inst
 	s := inst.sup
+
+	// A worker on every replica only observes: it has no term to fence its writes
+	// with, and the same call would otherwise succeed on the leader and fail
+	// elsewhere.
+	if s.spec.Placement == PlacementEveryReplica {
+		return nil, ErrWorkerReadOnly
+	}
 
 	// A cancelled caller never starts a proposal, even with a slot free.
 	if err := ctx.Err(); err != nil {

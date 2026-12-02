@@ -29,6 +29,9 @@ type StandaloneShard struct {
 	// Shard is the shard's id and key bounds.
 	Shard *cluster.Shard
 
+	// ReplicaId is the id of the one replica of the shard, as workers see it.
+	ReplicaId string
+
 	// Specs are the workers to run for the shard.
 	Specs []Spec
 
@@ -43,9 +46,9 @@ type StandaloneShard struct {
 }
 
 // StandaloneWorkers runs shard workers for in-process, single-replica
-// deployments such as the nonclustered stubs: there is no leadership to follow,
-// so every worker runs from Start until Stop, and a worker that fails is
-// restarted with backoff. It is not used by clustered nodes, whose workers are
+// deployments such as the nonclustered stubs: there is no leadership to follow
+// and the one replica is every placement at once, so every worker runs from Start
+// until Stop, and a worker that fails is restarted with backoff. It is not used by clustered nodes, whose workers are
 // supervised against Raft leadership.
 type StandaloneWorkers struct {
 	logger *slog.Logger
@@ -122,9 +125,10 @@ func (w *StandaloneWorkers) run(s StandaloneShard, spec Spec) {
 	var backoff time.Duration
 	for w.ctx.Err() == nil {
 		host := &standaloneHost{
-			ctx:    w.ctx,
-			shard:  s,
-			logger: logger,
+			ctx:      w.ctx,
+			shard:    s,
+			logger:   logger,
+			readOnly: spec.Placement == PlacementEveryReplica,
 		}
 		startedAt := time.Now()
 		err := w.runOnce(host, spec, logger)
@@ -181,6 +185,9 @@ type standaloneHost struct {
 	shard  StandaloneShard
 	logger *slog.Logger
 	fatal  atomic.Bool
+	// readOnly is set for a worker that runs on every replica: it never proposes,
+	// here or in a cluster.
+	readOnly bool
 }
 
 var _ Host = (*standaloneHost)(nil)
@@ -190,6 +197,8 @@ func (h *standaloneHost) Shard() *cluster.Shard {
 	s.State = cluster.ShardState_SHARD_STATE_ACTIVE
 	return s
 }
+
+func (h *standaloneHost) ReplicaId() string { return h.shard.ReplicaId }
 
 func (h *standaloneHost) Logger() *slog.Logger { return h.logger }
 
@@ -214,6 +223,9 @@ func (h *standaloneHost) ReadLocal(fn func(log *slog.Logger) error) (err error) 
 }
 
 func (h *standaloneHost) Propose(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error) {
+	if h.readOnly {
+		return nil, ErrWorkerReadOnly
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

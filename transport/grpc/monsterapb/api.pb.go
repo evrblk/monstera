@@ -863,8 +863,10 @@ type WorkerState struct {
 	// instances that have not returned yet.
 	Blocked         bool  `protobuf:"varint,8,opt,name=blocked,proto3" json:"blocked,omitempty"`
 	LeakedInstances int32 `protobuf:"varint,9,opt,name=leaked_instances,json=leakedInstances,proto3" json:"leaked_instances,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Where the worker runs: "leader" or "replica".
+	Placement     string `protobuf:"bytes,10,opt,name=placement,proto3" json:"placement,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkerState) Reset() {
@@ -958,6 +960,13 @@ func (x *WorkerState) GetLeakedInstances() int32 {
 		return x.LeakedInstances
 	}
 	return 0
+}
+
+func (x *WorkerState) GetPlacement() string {
+	if x != nil {
+		return x.Placement
+	}
+	return ""
 }
 
 type RaftStats struct {
@@ -1595,7 +1604,7 @@ const file_transport_grpc_monsterapb_api_proto_rawDesc = "" +
 	"\aseeding\x18\x03 \x01(\bR\aseeding\x12!\n" +
 	"\fseeded_index\x18\x04 \x01(\x04R\vseededIndex\x12\x16\n" +
 	"\x06frozen\x18\x05 \x01(\bR\x06frozen\x12E\n" +
-	"\aworkers\x18\x06 \x03(\v2+.com.evrblk.monstera.monsterapb.WorkerStateR\aworkers\"\xb4\x02\n" +
+	"\aworkers\x18\x06 \x03(\v2+.com.evrblk.monstera.monsterapb.WorkerStateR\aworkers\"\xd2\x02\n" +
 	"\vWorkerState\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\arunning\x18\x02 \x01(\bR\arunning\x12\x1a\n" +
@@ -1606,7 +1615,9 @@ const file_transport_grpc_monsterapb_api_proto_rawDesc = "" +
 	"\n" +
 	"last_error\x18\a \x01(\tR\tlastError\x12\x18\n" +
 	"\ablocked\x18\b \x01(\bR\ablocked\x12)\n" +
-	"\x10leaked_instances\x18\t \x01(\x05R\x0fleakedInstances\"\xbc\x03\n" +
+	"\x10leaked_instances\x18\t \x01(\x05R\x0fleakedInstances\x12\x1c\n" +
+	"\tplacement\x18\n" +
+	" \x01(\tR\tplacement\"\xbc\x03\n" +
 	"\tRaftStats\x12?\n" +
 	"\x05state\x18\x01 \x01(\x0e2).com.evrblk.monstera.monsterapb.RaftStateR\x05state\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12$\n" +

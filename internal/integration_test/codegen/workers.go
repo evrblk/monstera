@@ -14,15 +14,21 @@ import (
 )
 
 // MyCoreWorkerEnv is everything a shard worker of MyCore gets: the shard it runs for,
-// typed access to the core's local state, and typed proposals through the shard's
-// own Raft group. It has no client on purpose: it cannot reach another shard.
+// the replica it runs on, typed access to that replica's local state, and typed
+// proposals through the shard's own Raft group. It has no client on purpose: it
+// cannot reach another shard.
 // A worker that needs more (another Monstera client, an HTTP client) captures it
 // in the factory function it registers.
+// A worker that runs on the shard's leader (the default) may propose updates. A worker
+// registered with monstera.OnEveryReplica only observes its replica, where the local
+// state trails the leader like any follower read, and every call of its Updater fails
+// with monstera.ErrWorkerReadOnly.
 type MyCoreWorkerEnv struct {
-	Shard   *cluster.Shard   // copy: id and key bounds
-	Reader  MyCoreReaderApi  // direct, in-process reads of this replica's state
-	Updater MyCoreUpdaterApi // updates proposed through this shard's Raft group
-	Logger  *slog.Logger
+	Shard     *cluster.Shard   // copy: id and key bounds
+	ReplicaId string           // the replica this instance runs on
+	Reader    MyCoreReaderApi  // direct, in-process reads of this replica's state
+	Updater   MyCoreUpdaterApi // updates proposed through this shard's Raft group
+	Logger    *slog.Logger
 }
 
 // MyCoreReaderApi reads the local state of the replica a worker runs on. Reads are
@@ -48,24 +54,28 @@ type MyCoreUpdaterApi interface {
 // worker start, so it must be cheap and must not block or do I/O.
 type MyCoreWorkerFactory func(env *MyCoreWorkerEnv) monstera.ShardWorker
 
-// MyCoreWorkerRegistration is one named worker of MyCore.
+// MyCoreWorkerRegistration is one named worker of MyCore, with where it runs.
 type MyCoreWorkerRegistration struct {
-	Name string
-	New  MyCoreWorkerFactory
+	Name      string
+	Placement monstera.WorkerPlacement
+	New       MyCoreWorkerFactory
 }
 
 // MyCoreAdapterOption configures a MyCoreCoreAdapter.
 type MyCoreAdapterOption func(*MyCoreCoreAdapter)
 
-// WithMyCoreShardWorker registers a worker of MyCore under name: one
-// instance runs on the leader of every shard of the core, exactly while it leads.
+// WithMyCoreShardWorker registers a worker of MyCore under name. By default
+// one instance runs on the leader of every shard of the core, exactly while it leads;
+// monstera.OnEveryReplica runs one on every replica instead.
 // The name identifies the worker in metrics and in NodeConfig.DisabledShardWorkers;
 // it may be used once per core.
-func WithMyCoreShardWorker(name string, factory MyCoreWorkerFactory) MyCoreAdapterOption {
+func WithMyCoreShardWorker(name string, factory MyCoreWorkerFactory, opts ...monstera.WorkerOption) MyCoreAdapterOption {
+	settings := monstera.ApplyWorkerOptions(opts...)
 	return func(a *MyCoreCoreAdapter) {
 		a.workers = append(a.workers, MyCoreWorkerRegistration{
-			Name: name,
-			New:  factory,
+			Name:      name,
+			New:       factory,
+			Placement: settings.Placement,
 		})
 	}
 }
@@ -81,6 +91,7 @@ func (a *MyCoreCoreAdapter) ShardWorkers() []monstera.ShardWorkerSpec {
 			New: func(host monstera.WorkerHost) monstera.ShardWorker {
 				return w.New(a.newWorkerEnv(host))
 			},
+			Placement: w.Placement,
 		}
 	}
 	return specs
@@ -95,7 +106,8 @@ func (a *MyCoreCoreAdapter) newWorkerEnv(host monstera.WorkerHost) *MyCoreWorker
 			lowerBound: a.shardLowerBound,
 			upperBound: a.shardUpperBound,
 		},
-		Shard: host.Shard(),
+		ReplicaId: host.ReplicaId(),
+		Shard:     host.Shard(),
 		Updater: &myCoreUpdater{
 			host:       host,
 			lowerBound: a.shardLowerBound,

@@ -42,6 +42,10 @@ stub.Start() // runs one instance of every registered worker per shard
 defer stub.Stop()
 ```
 
+A worker that runs on every replica is registered in the same list, with `Placement: monstera.PlacementEveryReplica`.
+There is one replica per shard here, so every worker runs once per shard whatever its placement, with the shard's id as
+its replica id, and one that runs on every replica cannot propose, exactly as in a cluster.
+
 Every shard is always led and active in this mode, so a worker runs from `Start()` until `Stop()`, restarted with
 backoff if it fails. Its updates are serialized with every other write to the shard by the same lock the stub uses for
 client updates. A worker that captures a client for another core (see the shard workers page) captures this stub,

@@ -80,7 +80,11 @@ func runInfoFrom(ctx context.Context) *workerRunInfo {
 // interval (±10 % jitter) after the previous one ended. The first tick is
 // delayed by a random duration in [0, interval) so a node that gains many
 // leaderships at once does not run all their first ticks at once. An error from
-// fn is logged and counted and the loop continues; RunEvery marks progress at
+// fn is logged and counted and the loop continues, except ErrWorkerReadOnly: a
+// worker that runs on every replica and tries to write is misplaced, no retry can
+// help, and a failing tick would make it look alive, so the worker ends with the
+// error and is restarted with backoff, which every metric and replica state
+// shows. RunEvery marks progress at
 // the start and the end of every tick, and is idle in between, so a tick that
 // hangs is caught by stall detection (keep WorkerStallTimeout above the tick
 // timeout), a tick that fails quickly is not, and a long interval is never
@@ -122,7 +126,9 @@ func (w *runEveryWorker) Run(ctx context.Context) error {
 		info.markIdle(false)
 		info.progress()
 
-		w.tick(ctx, info)
+		if err := w.tick(ctx, info); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -130,7 +136,8 @@ func (w *runEveryWorker) Run(ctx context.Context) error {
 	}
 }
 
-func (w *runEveryWorker) tick(ctx context.Context, info *workerRunInfo) {
+// tick runs one tick. It returns an error only when the worker must end.
+func (w *runEveryWorker) tick(ctx context.Context, info *workerRunInfo) (fatal error) {
 	tctx, cancel := context.WithTimeout(ctx, w.tickTimeout)
 	defer cancel()
 
@@ -138,6 +145,10 @@ func (w *runEveryWorker) tick(ctx context.Context, info *workerRunInfo) {
 	switch {
 	case err == nil:
 		info.tick("ok", nil)
+	case errors.Is(err, ErrWorkerReadOnly):
+		info.logger.Error("worker proposed an update but runs on every replica, where it is read-only; stopping it", "error", err)
+		info.tick("error", err)
+		fatal = err
 	case errors.Is(err, ErrWorkerHalted) || errors.Is(err, ErrNotLeader) || ctx.Err() != nil:
 		// The worker is being stopped, or leadership just moved and the supervisor
 		// has not cancelled it yet (the gate notices first); not a failure of the
@@ -151,6 +162,7 @@ func (w *runEveryWorker) tick(ctx context.Context, info *workerRunInfo) {
 		info.tick("error", err)
 	}
 	info.progress()
+	return fatal
 }
 
 // jittered returns d with up to ±10 % random jitter.

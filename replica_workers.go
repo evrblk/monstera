@@ -31,6 +31,10 @@ func (b replicaWorkerBackend) Barrier(ctx context.Context, enqueueTimeout time.D
 	return b.r.raft.Barrier(ctx, enqueueTimeout)
 }
 
+// CaughtUp reports whether this replica has heard from a leader and its core has
+// applied everything the replica knows to be committed; see raft.Raft.CaughtUp.
+func (b replicaWorkerBackend) CaughtUp() bool { return b.r.raft.CaughtUp() }
+
 func (b replicaWorkerBackend) LoadPhase() cluster.ShardState { return b.r.loadPhase() }
 
 func (b replicaWorkerBackend) Frozen() bool { return b.r.frozenAt() > 0 }

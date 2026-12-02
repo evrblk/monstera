@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync/atomic"
 
 	hraft "github.com/hashicorp/raft"
 )
@@ -25,13 +26,20 @@ type AppCoreSnapshot interface {
 // fsmAdapter bridges the hashicorp/raft FSM interface with an AppCore.
 type fsmAdapter struct {
 	core AppCore
+
+	// applied is the log index of the last command the core finished applying.
+	// hraft's own applied index is the last index handed to the FSM goroutine,
+	// which may be far ahead of this one.
+	applied atomic.Uint64
 }
 
 var _ hraft.FSM = &fsmAdapter{}
 
 // Apply is called once a log entry is committed by a majority of the cluster.
 func (f *fsmAdapter) Apply(l *hraft.Log) any {
-	return f.core.Apply(l.Index, l.Data)
+	resp := f.core.Apply(l.Index, l.Data)
+	f.applied.Store(l.Index)
+	return resp
 }
 
 // Snapshot returns an FSMSnapshot used to support log compaction and follower

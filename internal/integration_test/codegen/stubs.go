@@ -297,7 +297,8 @@ type myCoreCoreNonclusteredAdapter struct {
 
 type MyStubNonclusteredApplicationCoresFactory struct {
 	MyCoreCoreFactoryFunc func(shardId string, lowerBound cluster.ShardKey, upperBound cluster.ShardKey) MyCoreCoreApi
-	// Workers of MyCore, started by the stub's Start for every shard.
+	// Workers of MyCore, started by the stub's Start for every shard. The stub
+	// has one replica per shard, so a worker runs once per shard whatever its placement.
 	MyCoreWorkers []MyCoreWorkerRegistration
 }
 type MyStubNonclusteredStub struct {
@@ -521,6 +522,7 @@ func (s *MyStubNonclusteredStub) Start() {
 				defer adapter.mu.RUnlock()
 				return fn(s.logger)
 			},
+			ReplicaId: adapter.id,
 			Shard: &cluster.Shard{
 				Id:         adapter.id,
 				LowerBound: uint32(adapter.lowerBound),

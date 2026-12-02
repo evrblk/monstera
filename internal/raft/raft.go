@@ -89,10 +89,14 @@ type snapshotSession struct {
 
 // Raft wraps the HashiCorp Raft implementation with a Badger store backend.
 type Raft struct {
-	hraft     *hraft.Raft
-	hstore    *HraftBadgerStore
-	hfss      *hraft.FileSnapshotStore
-	transport *RaftTransport
+	hraft *hraft.Raft
+	fsm   *fsmAdapter
+	// leaderCommit is what leaders have told this replica about their commit
+	// index; see CaughtUp.
+	leaderCommit leaderCommit
+	hstore       *HraftBadgerStore
+	hfss         *hraft.FileSnapshotStore
+	transport    *RaftTransport
 
 	// nodeId, applicationName, shardId and replicaId identify this replica in
 	// metrics.
@@ -718,6 +722,10 @@ func (r *Raft) snapshotDeadlineFired(session *snapshotSession) {
 
 func (r *Raft) appendEntries(request *raftpb.AppendEntriesRequest) (*raftpb.AppendEntriesResponse, error) {
 	ch := make(chan hraft.RPCResponse, 1)
+	// A leader's commit index is a fact whether or not this replica can accept the
+	// entries that came with it, so it is recorded before they are handed over.
+	r.leaderCommit.note(request.LeaderCommitIndex)
+
 	rpc := hraft.RPC{
 		Command:  decodeAppendEntriesRequest(request),
 		RespChan: ch,
@@ -845,6 +853,7 @@ func NewRaft(baseDir string, nodeId string, applicationName string, shardId stri
 
 	return &Raft{
 		hraft:                  r,
+		fsm:                    fsm,
 		hstore:                 hstore,
 		hfss:                   hfss,
 		transport:              transport,

@@ -25,11 +25,22 @@ type testCore struct {
 	mu      sync.Mutex
 	values  map[string]string
 	counter int
+	// applied counts the Update2 calls that reached the core, by request field.
+	applied map[string]int
 }
 
 var _ MyCoreCoreApi = (*testCore)(nil)
 
-func newTestCore() *testCore { return &testCore{values: map[string]string{}} }
+func newTestCore() *testCore {
+	return &testCore{values: map[string]string{}, applied: map[string]int{}}
+}
+
+// appliedFrom is how many Update2 calls with the given field reached the core.
+func (c *testCore) appliedFrom(field string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.applied[field]
+}
 
 func (c *testCore) Snapshot() monstera.ApplicationCoreSnapshot { return nil }
 func (c *testCore) Restore(...io.ReadCloser) error             { return nil }
@@ -68,6 +79,7 @@ func (c *testCore) Update2(req *Update2Request, log *slog.Logger) (*Update2Respo
 		return &Update2Response{ApplicationError: mrpc.NewError(mrpc.InvalidRequest, "update refused")}, nil
 	}
 	c.counter++
+	c.applied[req.Payload.Field]++
 	return &Update2Response{Payload: &types.Update2Response{Field: strconv.Itoa(c.counter)}}, nil
 }
 
@@ -99,6 +111,7 @@ type fakeHost struct {
 var _ monstera.WorkerHost = (*fakeHost)(nil)
 
 func (h *fakeHost) Shard() *cluster.Shard { return h.shard }
+func (h *fakeHost) ReplicaId() string     { return "replica" }
 func (h *fakeHost) Logger() *slog.Logger  { return slog.Default() }
 func (h *fakeHost) Progress()             {}
 
@@ -340,4 +353,122 @@ func TestNonclusteredStubWithoutWorkersStartsAndStopsCleanly(t *testing.T) {
 	}, nil)
 	stub.Start()
 	stub.Stop()
+}
+
+func TestAdapterRegistersPlacementsFromOptions(t *testing.T) {
+	factory := func(*MyCoreWorkerEnv) monstera.ShardWorker { return nopWorker{} }
+	adapter := NewMyCoreCoreAdapter("node", "shard", "replica", 0, 0xffffffff, newTestCore(),
+		WithMyCoreShardWorker("default", factory),
+		WithMyCoreShardWorker("leader", factory, monstera.OnLeader()),
+		WithMyCoreShardWorker("everywhere", factory, monstera.OnEveryReplica()),
+		WithMyCoreShardWorker("last-wins", factory, monstera.OnEveryReplica(), monstera.OnLeader()),
+	)
+
+	got := adapter.ShardWorkers()
+	require.Len(t, got, 4)
+	for i, want := range []struct {
+		name      string
+		placement monstera.WorkerPlacement
+	}{
+		{"default", monstera.PlacementLeader},
+		{"leader", monstera.PlacementLeader},
+		{"everywhere", monstera.PlacementEveryReplica},
+		{"last-wins", monstera.PlacementLeader},
+	} {
+		require.Equal(t, want.name, got[i].Name)
+		require.Equal(t, want.placement, got[i].Placement, want.name)
+	}
+}
+
+func TestWorkerEnvKnowsItsReplica(t *testing.T) {
+	env, _ := envFor(t, newTestCore())
+	require.Equal(t, "replica", env.ReplicaId)
+}
+
+// The nonclustered stub has one replica per shard. A worker registered for every
+// replica runs once per shard there, reads, and cannot write, as in a cluster,
+// while a leader worker next to it still writes. Proposing from the replica
+// worker ends it, and the stub restarts it with backoff.
+func TestNonclusteredStubRunsReplicaPlacementReadOnly(t *testing.T) {
+	var mu sync.Mutex
+	replicaIds := map[string]string{} // shard id -> replica id seen by the observer
+	proposeErrs := make(chan error, 16)
+	reads := make(chan struct{}, 64)
+
+	factory := &MyStubNonclusteredApplicationCoresFactory{
+		MyCoreCoreFactoryFunc: func(string, cluster.ShardKey, cluster.ShardKey) MyCoreCoreApi { return newTestCore() },
+		MyCoreWorkers: []MyCoreWorkerRegistration{
+			{
+				Name:      "observer",
+				Placement: monstera.PlacementEveryReplica,
+				New: func(env *MyCoreWorkerEnv) monstera.ShardWorker {
+					mu.Lock()
+					replicaIds[env.Shard.Id] = env.ReplicaId
+					mu.Unlock()
+					return monstera.RunEvery(10*time.Millisecond, time.Second, func(ctx context.Context) error {
+						if _, err := env.Reader.Read2(ctx, &types.Read2Request{}); err != nil {
+							return err
+						}
+						select {
+						case reads <- struct{}{}:
+						default:
+						}
+						// Misplaced on purpose: an observer that writes.
+						_, err := env.Updater.Update2(ctx, &types.Update2Request{Field: "from observer"})
+						select {
+						case proposeErrs <- err:
+						default:
+						}
+						return err
+					})
+				},
+			},
+			{
+				Name: "writer",
+				New: func(env *MyCoreWorkerEnv) monstera.ShardWorker {
+					return monstera.RunEvery(10*time.Millisecond, time.Second, func(ctx context.Context) error {
+						_, err := env.Updater.Update2(ctx, &types.Update2Request{Field: "from writer"})
+						return err
+					})
+				},
+			},
+		},
+	}
+	stub := NewMyStubNonclusteredStub(2, factory, slog.Default())
+	stub.Start()
+	t.Cleanup(stub.Stop)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(replicaIds) == 2 && len(reads) >= 2
+	}, 10*time.Second, 5*time.Millisecond, "the observer runs once per shard")
+
+	select {
+	case err := <-proposeErrs:
+		require.ErrorIs(t, err, monstera.ErrWorkerReadOnly)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the observer never tried to write")
+	}
+
+	mu.Lock()
+	for shardId, replicaId := range replicaIds {
+		require.Equal(t, shardId, replicaId, "the stub's one replica is named after its shard")
+	}
+	mu.Unlock()
+
+	// The leader worker next to the observer keeps writing, and nothing from the
+	// observer, which tried every tick, ever reached a core.
+	adapters := stub.myCoreCores
+	require.Eventually(t, func() bool {
+		for _, a := range adapters {
+			if a.core.(*testCore).appliedFrom("from writer") < 3 {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 5*time.Millisecond, "the leader worker writes")
+	for _, a := range adapters {
+		require.Zero(t, a.core.(*testCore).appliedFrom("from observer"))
+	}
 }

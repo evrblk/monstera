@@ -199,8 +199,12 @@ type WorkerState struct {
 	// Name is the worker's name within its core.
 	Name string
 
-	// Running is true while the worker's Run is executing, which happens only on
-	// the shard's leader replica.
+	// Placement is where the worker runs: "leader" (one instance per shard, on its
+	// leader replica) or "replica" (one instance on every replica).
+	Placement string
+
+	// Running is true while the worker's Run is executing. For a "leader" worker
+	// that happens only on the shard's leader replica.
 	Running bool
 
 	// Disabled is true while this node is configured not to run the worker
@@ -222,7 +226,8 @@ type WorkerState struct {
 
 	// Blocked is true while the worker should run on this replica but is held
 	// back because too many abandoned instances of it (see LeakedInstances) are
-	// still alive. The replica then hands its leadership to another one.
+	// still alive. A "leader" worker's replica then hands its leadership to another
+	// one; a "replica" worker just stays down on this replica.
 	Blocked bool
 
 	// LeakedInstances counts instances of the worker that ignored cancellation,

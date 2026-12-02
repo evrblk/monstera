@@ -73,8 +73,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   routing from the phase it is given, `Update` loads it once. `removed` is an atomic the worker gate
   re-reads. `readLocal` = the worker read path (see Shard workers).
 - `worker.go`, `worker_standalone.go`, `replica_workers.go` — the thin root side of shard workers (see the
-  Shard workers section): the public contract (`ShardWorker`, `WorkerHost`, `ShardWorkerSpec`,
-  `ShardWorkerSource`, `RunEvery`; `StopCause` and the three errors are re-exports of
+  Shard workers section): the public contract (`ShardWorker`, `WorkerHost`, `WorkerPlacement`,
+  `ShardWorkerSpec`, `ShardWorkerSource`, `RunEvery`; `StopCause` and the four errors are re-exports of
   `internal/shardworker`), `StandaloneWorkers`/`StandaloneShard` (wrapper for generated code), and
   `replicaWorkerBackend` (adapts a `replica` to `shardworker.Backend`). Everything else lives in
   `internal/shardworker`.
@@ -100,6 +100,7 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 - `internal/raft/` — `raft.go` (Raft wrapper: Apply timeout, leader lookup (`GetRaftLeader`,
   `WaitForNewLeader`), `GetRaftStats() RaftStats` (term/log/commit/applied indexes, LastContact),
   `leadership.go` (`CurrentTerm`, `LeadershipSignal`, `Barrier(ctx, …)` with its own bounded wait,
+  `caughtup.go` (`CaughtUp`: follower catch-up for replica workers, see Shard workers),
   `Enqueue`/`PendingUpdate.Wait` = `Update` split into enqueue + wait; the Apply timeout bounds only
   enqueueing, never the commit; exported sentinel errors so nobody imports hashicorp types),
   membership (`Bootstrap/AddVoter/RemoveServer/GetConfiguration`), snapshot install streaming via
@@ -179,15 +180,37 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 
 ## Shard workers (internal/shardworker)
 
-Per-shard background work that runs **on the Raft leader, outside the FSM** (not replayed, may use
-clock/rand/I/O; changes state only by proposing updates). Registered with the core
-(`With<Core>ShardWorker`), found by the node through `ApplicationCore.(ShardWorkerSource)`; cores without
-workers cost nothing. Public docs: `docs/shard-workers.md`.
+Per-shard background work **outside the FSM** (not replayed, may use clock/rand/I/O; changes state only by
+proposing updates). Two placements (`WorkerPlacement`, `Spec.Placement`): **leader** (default, one instance per
+shard on the Raft leader, the only kind that proposes) and **every replica** (read-only observer, see below).
+Registered with the core (`With<Core>ShardWorker(name, factory, opts...)`; `monstera.OnEveryReplica()` /
+`OnLeader()` set the placement through `WorkerOption`/`ApplyWorkerOptions`; one env type for both, the
+registration carries `Placement` into `ShardWorkerSpec`), found by the node through
+`ApplicationCore.(ShardWorkerSource)`; cores without workers cost nothing. Public docs: `docs/shard-workers.md`.
 
 - **One supervisor per (replica, worker name)**, level-triggered: every wake-up (leadership signal, config
   apply poke, poll tick) recomputes `desired = node ready ∧ ¬removed ∧ ¬disabled ∧ phase==ACTIVE ∧
   ¬frozen ∧ Leader ∧ term==startTerm` and converges. `Set.watchLeadership` is the single consumer of
   hraft's one-slot `LeaderCh` (wake-up only, never truth) and fans out to supervisors.
+- **Every-replica placement** (`PlacementEveryReplica`): `wantCause` skips the Raft state/term block (only
+  `RaftState()==Shutdown` stops it, as `replica_failed`), so a failover starts and stops nothing and the instance's
+  `startTerm` is unused (0). `warmUp` replaces the Barrier for a replica that does not lead with a wait (idle
+  wait at the poll rate, inside `start`, so no spin) for `Backend.CaughtUp()`; a replica that leads at start
+  still pays the Barrier. `workerHost.Propose` returns `ErrWorkerReadOnly` first thing on every replica
+  (the generated `Updater` goes through it, so it fails after validating; `RunEvery` treats `ErrWorkerReadOnly` as
+fatal for the worker: it returns the error, so the supervisor counts an `error` exit and restarts with backoff,
+instead of letting a misplaced worker fail tick after tick). No leadership hand-off at the leak cap (it would not bring the
+  worker back); the worker is just `Blocked`. `placement` is a label of every `monstera_worker_*` series and
+  `WorkerState.Placement`. Worker names are unique per core across both placements (`ValidateSpecs`).
+- **`Raft.CaughtUp()`** (`internal/raft/caughtup.go`) is what "caught up" means for a follower, three
+  conditions: (1) a leader told this replica a commit index (`leaderCommit`, recorded in the `appendEntries`
+  handler from every message that carries one; heartbeats carry none, so hraft's `LastContact` is NOT enough: a
+  restarted follower has `commit_index` 0 until a replication message arrives) and its own commit index reached it;
+  (2) hraft `AppliedIndex >= CommitIndex`; (3) the FSM itself finished: hraft's applied index is only "handed to the
+  FSM goroutine" (its doc says the FSM may lag), so `fsmAdapter.applied` (index of the last command `Apply` returned)
+  is compared against the command entries in the log up to the commit index (`stateMachineHasApplied` scans entries
+  above `max(fsmApplied, lastSnapshotIndex)`, first command found => not yet). It builds the whole stats map and may
+  read the log, so only a worker waiting to start calls it, and it is not re-checked afterwards.
 - **Start** = read `State()` then `CurrentTerm()`, `Barrier` (bounded by `WorkerBarrierTimeout`; hraft's
   timeout bounds only enqueueing), read state/term again and require `Leader ∧ term unchanged`; that term
   is `startTerm`. A re-election always bumps the term, so "lost and regained" is caught by the term even
@@ -230,12 +253,14 @@ workers cost nothing. Public docs: `docs/shard-workers.md`.
   (`core/worker`, `core/*`, `*`; read at node start, reported as `WorkerState.Disabled`); stall timeout
   0 = default, negative = off. There is deliberately no run-time or cluster-wide way to stop a worker.
 - **Single-node**: `StandaloneWorkers` runs workers for the nonclustered stub (always leader and ACTIVE),
-  serialized with updates through the shard adapter's lock; no supervisor, no gate.
+  serialized with updates through the shard adapter's lock; no supervisor, no gate. Both placements run from `Start`
+  to `Stop`; a replica worker's host is read-only here too and `StandaloneShard.ReplicaId` is the shard id.
 - Contract for authors: proposals must be idempotent or CAS (two instances overlap briefly during failover;
   `Propose` returns "outcome unknown" when its ctx ends first); captured dependencies (injected clients)
   are NOT fenced by the gate. Workers are stopped while a shard is SPLITTING/ACTIVATING/INACTIVE.
-- Tests: `internal/shardworker/*_test.go` (fake `Backend`, manual clock), `worker_core_test.go` (root:
-  replica/adapter side), `internal/integration_test/workers/` (3+1 node local cluster),
+- Tests: `internal/shardworker/*_test.go` (fake `Backend`, manual clock; `placement_test.go` for replica
+  workers), `internal/raft/caughtup_test.go`, `worker_core_test.go` (root: replica/adapter side),
+  `internal/integration_test/workers/` (3+1 node local cluster; `replica_workers_test.go`),
   `split/workers_test.go`.
 
 ## Control plane: sequences (control/)

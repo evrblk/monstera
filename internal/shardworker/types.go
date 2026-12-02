@@ -32,6 +32,11 @@ var (
 	// and the replica shut itself down.
 	ErrReplicaFatal = errors.New("replica shut down after a fatal core error")
 
+	// ErrWorkerReadOnly is returned for a proposal from a worker whose placement
+	// does not allow writes: a worker that runs on every replica only observes its
+	// replica.
+	ErrWorkerReadOnly = errors.New("shard worker runs on every replica and is read-only")
+
 	// ErrShardFrozen is the result of an update that was committed after the
 	// shard froze at a split cutoff. Node-side re-routing matches on its message
 	// when it comes back over a transport, so keep the text stable.
@@ -68,10 +73,36 @@ const (
 // public name.
 const stopDisabled StopCause = "disabled"
 
+// Placement says on which replicas of a shard a worker runs. It mirrors
+// monstera.WorkerPlacement, which documents it.
+type Placement int
+
+const (
+	// PlacementLeader runs one instance per shard, on the Raft leader, exactly
+	// while it leads. It is the zero value.
+	PlacementLeader Placement = iota
+	// PlacementEveryReplica runs one instance on every serving replica of the
+	// shard, independent of leadership, and never proposes.
+	PlacementEveryReplica
+)
+
+// String is the placement's metric label and its name in replica states.
+func (p Placement) String() string {
+	switch p {
+	case PlacementLeader:
+		return "leader"
+	case PlacementEveryReplica:
+		return "replica"
+	default:
+		return "unknown"
+	}
+}
+
 // Host is what a worker factory gets: the untyped view of one worker instance on
 // one replica. It has the method set of monstera.WorkerHost, which documents it.
 type Host interface {
 	Shard() *cluster.Shard
+	ReplicaId() string
 	Logger() *slog.Logger
 	ReadLocal(fn func(log *slog.Logger) error) error
 	Propose(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error)
@@ -82,6 +113,9 @@ type Host interface {
 type Spec struct {
 	// Name identifies the worker within its core.
 	Name string
+
+	// Placement says on which replicas of the shard the worker runs.
+	Placement Placement
 
 	// New builds a fresh worker instance, on the supervisor goroutine, at every
 	// start.

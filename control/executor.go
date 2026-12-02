@@ -160,9 +160,24 @@ func (e *Executor) executeStep(ctx context.Context, current, target *cluster.Con
 }
 
 // checkPreconditions verifies the cluster is where we expect before pushing:
-// every existing node is at current.Version (or already at target.Version, which
-// is a safe resume of a partially-applied step), and the transition is safe.
+// every existing node runs exactly the current config (or already the target
+// config, which is a safe resume of a partially-applied step), and the
+// transition is safe.
+//
+// Configs are compared by content, not by version: a version number alone does
+// not identify a config. Two sequences planned from the same base config both
+// target base.Version+1, and a node that already applied the first one must not
+// be mistaken for one that applied the second.
 func (e *Executor) checkPreconditions(ctx context.Context, current, target *cluster.Config) error {
+	currentHash, err := current.Hash()
+	if err != nil {
+		return fmt.Errorf("hashing current config: %w", err)
+	}
+	targetHash, err := target.Hash()
+	if err != nil {
+		return fmt.Errorf("hashing target config: %w", err)
+	}
+
 	for _, n := range current.ListNodes() {
 		cfg, err := e.getConfig(ctx, n.GrpcAddress)
 		if err != nil {
@@ -171,9 +186,19 @@ func (e *Executor) checkPreconditions(ctx context.Context, current, target *clus
 		if cfg == nil {
 			return fmt.Errorf("drift check: node %s (%s) reports no config", n.Id, n.GrpcAddress)
 		}
-		if cfg.Version != current.Version && cfg.Version != target.Version {
-			return fmt.Errorf("drift: node %s at version %d, expected %d (or already-applied %d)", n.Id, cfg.Version, current.Version, target.Version)
+		hash, err := cfg.Hash()
+		if err != nil {
+			return fmt.Errorf("drift check: hashing config of node %s (%s): %w", n.Id, n.GrpcAddress, err)
 		}
+		if hash == currentHash || hash == targetHash {
+			continue
+		}
+		if cfg.Version == current.Version || cfg.Version == target.Version {
+			return fmt.Errorf("drift: node %s is at version %d, but its config differs from the one this sequence expects at that version "+
+				"(was the cluster changed after the base config file was written? refresh it with `monstera cluster get-config`)",
+				n.Id, cfg.Version)
+		}
+		return fmt.Errorf("drift: node %s at version %d, expected %d (or already-applied %d)", n.Id, cfg.Version, current.Version, target.Version)
 	}
 	if err := cluster.ValidateTransition(current, target); err != nil {
 		return fmt.Errorf("unsafe transition v%d -> v%d: %w", current.Version, target.Version, err)
@@ -181,16 +206,20 @@ func (e *Executor) checkPreconditions(ctx context.Context, current, target *clus
 	return nil
 }
 
-// pushConfig installs target on a node, skipping nodes already at target.Version
-// (idempotent re-push / resume) and bootstrapping unprovisioned nodes (e.g.
+// pushConfig installs target on a node, skipping nodes already running exactly
+// target (idempotent re-push / resume) and bootstrapping unprovisioned nodes (e.g.
 // add-node's fresh node) instead of pushing an update.
 func (e *Executor) pushConfig(ctx context.Context, node *cluster.Node, target *cluster.Config) error {
-	if cfg, err := e.getConfig(ctx, node.GrpcAddress); err == nil && cfg != nil && cfg.Version == target.Version {
+	targetHash, err := target.Hash()
+	if err != nil {
+		return fmt.Errorf("hashing target config: %w", err)
+	}
+	if reportedHash(e.getConfig(ctx, node.GrpcAddress)) == targetHash {
 		return nil
 	}
 
 	uctx, ucancel := context.WithTimeout(ctx, e.opts.RPCTimeout)
-	err := e.admin.UpdateClusterConfig(uctx, node.GrpcAddress, target)
+	err = e.admin.UpdateClusterConfig(uctx, node.GrpcAddress, target)
 	ucancel()
 	if err == nil || !isNotProvisioned(err) {
 		return err
@@ -280,16 +309,35 @@ func (e *Executor) executeBake(ctx context.Context, cfg *cluster.Config, step *S
 	return nil
 }
 
+// awaitConverged waits until every node of target runs exactly target (same
+// content, not merely the same version number).
 func (e *Executor) awaitConverged(ctx context.Context, target *cluster.Config) error {
+	targetHash, err := target.Hash()
+	if err != nil {
+		return fmt.Errorf("hashing target config: %w", err)
+	}
 	return e.poll(ctx, fmt.Sprintf("all nodes to converge to version %d", target.Version), func(ctx context.Context) (bool, error) {
 		for _, n := range target.ListNodes() {
-			cfg, err := e.getConfig(ctx, n.GrpcAddress)
-			if err != nil || cfg == nil || cfg.Version != target.Version {
+			if reportedHash(e.getConfig(ctx, n.GrpcAddress)) != targetHash {
 				return false, nil
 			}
 		}
 		return true, nil
 	})
+}
+
+// reportedHash returns the content hash of the config a node reported, or "" if the
+// node did not report one (unreachable, not provisioned) or it cannot be hashed.
+// "" never equals a real hash, so a node without a config matches nothing.
+func reportedHash(cfg *cluster.Config, err error) string {
+	if err != nil || cfg == nil {
+		return ""
+	}
+	hash, err := cfg.Hash()
+	if err != nil {
+		return ""
+	}
+	return hash
 }
 
 func (e *Executor) awaitGate(ctx context.Context, g Gate, cfg *cluster.Config) error {

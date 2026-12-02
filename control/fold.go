@@ -14,8 +14,15 @@ import (
 func applyMutation(cfg *cluster.Config, m Mutation) error {
 	switch m.Kind {
 	case MutationAddNode:
-		_, err := cfg.CreateNode(m.NodeId, m.GrpcAddress)
-		return err
+		if _, err := cfg.CreateNode(m.NodeId, m.GrpcAddress); err != nil {
+			return err
+		}
+		if m.Zone != "" {
+			return cfg.SetNodeZone(m.NodeId, m.Zone)
+		}
+		return nil
+	case MutationSetNodeZone:
+		return cfg.SetNodeZone(m.NodeId, m.Zone)
 	case MutationAddReplica:
 		_, err := cfg.AddReplica(m.ApplicationName, m.ShardId, m.ReplicaId, m.ReplicaNodeId)
 		return err

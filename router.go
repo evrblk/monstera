@@ -26,6 +26,7 @@ var (
 // the pair together.
 type Router struct {
 	nodesById    map[string]*cluster.Node
+	nodeZones    map[string]string
 	shardsById   map[string]*cluster.Shard
 	replicasById map[string]*cluster.Replica
 	apps         map[string]*routerApp
@@ -57,6 +58,7 @@ type routableShard struct {
 func NewRouter(cfg *cluster.Config) *Router {
 	r := &Router{
 		nodesById:    make(map[string]*cluster.Node),
+		nodeZones:    make(map[string]string),
 		shardsById:   make(map[string]*cluster.Shard),
 		replicasById: make(map[string]*cluster.Replica),
 		apps:         make(map[string]*routerApp),
@@ -67,6 +69,9 @@ func NewRouter(cfg *cluster.Config) *Router {
 
 	for _, n := range cfg.Nodes {
 		r.nodesById[n.Id] = n
+		if zone := n.Zone(); zone != "" {
+			r.nodeZones[n.Id] = zone
+		}
 	}
 
 	for _, a := range cfg.Applications {
@@ -150,6 +155,22 @@ func (r *Router) GetNode(nodeId string) (*cluster.Node, error) {
 		return n, nil
 	}
 	return nil, errRouteNodeNotFound
+}
+
+// nodeZone returns the zone label of the node with the given id (see
+// cluster.MetadataKeyZone), or "" if the node is unknown or has no zone.
+func (r *Router) nodeZone(nodeId string) string {
+	return r.nodeZones[nodeId]
+}
+
+// hasZone reports whether any node in the config carries the given zone label.
+func (r *Router) hasZone(zone string) bool {
+	for _, z := range r.nodeZones {
+		if z == zone {
+			return true
+		}
+	}
+	return false
 }
 
 // ListRoutableShards returns the application's routable shards (active or splitting),

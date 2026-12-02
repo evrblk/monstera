@@ -27,6 +27,8 @@ import (
 	"slices"
 	"sort"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/evrblk/monstera/internal/fsutil"
 )
 
@@ -44,6 +46,12 @@ const (
 	// KeyspacePerApplication holds the total size of an application's keyspace, currently 4 bytes.
 	// It is used for shard bounds calculation.
 	KeyspacePerApplication = 1 << 32
+
+	// MetadataKeyZone is the node metadata key that holds the node's zone: an
+	// opaque label for the failure/latency domain (availability zone, rack,
+	// datacenter) the node runs in. Clients configured with a zone prefer
+	// replicas on nodes with the same zone label for reads that allow followers.
+	MetadataKeyZone = "zone"
 )
 
 // LoadConfigFromFile loads monstera cluster config from either a binary Protobuf `.pb` or a JSON `.json` file.
@@ -237,6 +245,14 @@ func (c *Config) Validate() error {
 		err := validateMetadata(n.Metadata, fmt.Sprintf("node id %s", n.Id))
 		if err != nil {
 			return err
+		}
+
+		// An empty zone value is always a mistake, and would make the node
+		// look labeled while matching no client's zone.
+		for _, m := range n.Metadata {
+			if m.Key == MetadataKeyZone && m.Value == "" {
+				return fmt.Errorf("empty %s metadata value for node id %s", MetadataKeyZone, n.Id)
+			}
 		}
 	}
 
@@ -475,12 +491,28 @@ func (s *Shard) IsRoutable() bool {
 func (c *Config) sortShards() {
 	for _, a := range c.Applications {
 		sort.Slice(a.Shards, func(i, j int) bool {
-			if a.Shards[i].LowerBound != a.Shards[j].LowerBound {
-				return a.Shards[i].LowerBound < a.Shards[j].LowerBound
-			}
-			return a.Shards[i].Id < a.Shards[j].Id
+			return shardLess(a.Shards[i], a.Shards[j])
 		})
 	}
+}
+
+// shardLess is the canonical shard order: by lower bound, then by id.
+func shardLess(a, b *Shard) bool {
+	if a.LowerBound != b.LowerBound {
+		return a.LowerBound < b.LowerBound
+	}
+	return a.Id < b.Id
+}
+
+// shardsSorted reports whether every application's shards are in the canonical
+// order established by sortShards.
+func (c *Config) shardsSorted() bool {
+	for _, a := range c.Applications {
+		if !sort.SliceIsSorted(a.Shards, func(i, j int) bool { return shardLess(a.Shards[i], a.Shards[j]) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // validateMetadata checks that metadata keys are unique; parent names the
@@ -548,6 +580,40 @@ func (c *Config) CreateNode(id string, grpcAddress string) (*Node, error) {
 	c.Nodes = append(c.Nodes, node)
 
 	return node, nil
+}
+
+// Zone returns the node's zone label (the MetadataKeyZone metadata value), or
+// "" if the node has none.
+func (n *Node) Zone() string {
+	for _, m := range n.Metadata {
+		if m.Key == MetadataKeyZone {
+			return m.Value
+		}
+	}
+	return ""
+}
+
+// SetNodeZone sets the zone label of an existing node, replacing any previous
+// one. The zone must be non-empty; use it with the id of a node that is in the
+// config.
+func (c *Config) SetNodeZone(nodeId string, zone string) error {
+	if zone == "" {
+		return errors.New("zone must not be empty")
+	}
+
+	node, err := c.GetNode(nodeId)
+	if err != nil {
+		return err
+	}
+
+	for _, m := range node.Metadata {
+		if m.Key == MetadataKeyZone {
+			m.Value = zone
+			return nil
+		}
+	}
+	node.Metadata = append(node.Metadata, &Metadata{Key: MetadataKeyZone, Value: zone})
+	return nil
 }
 
 // GetNode returns the node with the given id, or an error if there is none.
@@ -729,8 +795,18 @@ func (c *Config) AddReplica(applicationName string, shardId string, replicaId st
 // Hash returns a stable content hash of the config: the hex-encoded SHA-256 of
 // its canonical protobuf encoding. Stability relies on MarshalVT emitting fields
 // in a deterministic order (the config uses only scalar and repeated fields, no maps).
+//
+// The hash does not depend on the order of an application's shards: a config that
+// was pushed to a node with its shards in fold order and one the node reloaded from
+// disk (the Load* functions sort shards) have the same content and the same hash.
+// The order of every other list (nodes, applications, replicas) is part of the hash.
 func (c *Config) Hash() (string, error) {
-	data, err := c.MarshalVT()
+	canonical := c
+	if !c.shardsSorted() {
+		canonical = proto.Clone(c).(*Config)
+		canonical.sortShards()
+	}
+	data, err := canonical.MarshalVT()
 	if err != nil {
 		return "", err
 	}

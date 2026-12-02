@@ -150,6 +150,7 @@ $ monstera config init \
   --node-id=node-02 --node-address=ip-10-0-10-63.us-west-2.compute.internal:7000 \
   --node-id=node-03 --node-address=ip-10-0-10-78.us-west-2.compute.internal:7000 \
   --output=./cluster_config.json
+# Optionally label the nodes with their zones: add one --node-zone per --node-id, in the same order (see Zones below).
 
 $ monstera config add-application \
   --config=./cluster_config.json \
@@ -189,9 +190,12 @@ section describes. Each sequence is pinned to a base config (`--config`) and che
 so it can be resumed if interrupted:
 
 ```shell
-# Add a new node to a running cluster.
+# Add a new node to a running cluster (--zone is optional, see Zones below).
 $ monstera cluster add-node --config=./cluster_config.json \
-  --node-id=node-04 --node-address=ip-10-0-10-90.us-west-2.compute.internal:7000
+  --node-id=node-04 --node-address=ip-10-0-10-90.us-west-2.compute.internal:7000 --zone=us-west-2a
+
+# Set (or change) the zone label of a node that is already in the cluster.
+$ monstera cluster set-node-zone --config=./cluster_config.json --node-id=node-01 --zone=us-west-2a
 
 # Move a shard's replica from one node to another (add, bake, remove).
 $ monstera cluster move-shard --config=./cluster_config.json \
@@ -208,6 +212,35 @@ live config:
 ```shell
 $ monstera cluster get-config --node-address=ip-10-0-10-14.us-west-2.compute.internal:7000
 ```
+
+A sequence is pinned to the exact `--config` it was planned against, and `monstera` never rewrites that file after
+applying it. To run another sequence (for example, labeling the next node) first refresh the file from the cluster,
+for instance `monstera cluster get-config --node-address=... --out=./cluster_config.json`. A sequence planned from a
+config that is behind the cluster is refused with a "drift" error instead of being applied.
+
+## Zones
+
+A node can be labeled with the **zone** it runs in: an availability zone, a rack, or a datacenter. The label is the
+node `metadata` entry with the key `zone`, and its value is an opaque string that is only compared for equality:
+
+```json
+{
+  "id": "node-01",
+  "grpc_address": "ip-10-0-10-14.us-west-2.compute.internal:7000",
+  "metadata": [{ "key": "zone", "value": "us-west-2a" }]
+}
+```
+
+The zone belongs to the node, not to its replicas: a replica never leaves its node, so all replicas of a node are in
+that node's zone. A `zone` entry must have a non-empty value. Label nodes when they are created (`config init
+--node-zone`, `config add-node --zone`, `cluster add-node --zone`) or later with `monstera cluster set-node-zone`,
+which rolls the label out like any other config change. Nodes themselves do not use the label.
+
+A Monstera **client** that is given its own zone (`ClientConfig.Zone`, see [Overview](/docs/overview.md)) prefers
+replicas on nodes in the same zone for read methods that allow follower reads, and falls back to the other
+replicas if those are unavailable. This saves cross-zone traffic and latency. It has no effect on updates or on
+reads that must go to the leader, and it does not decide where replicas are placed: to benefit from it, spread each
+shard's replicas over different zones when assigning them to nodes.
 
 ## Shard Splitting
 

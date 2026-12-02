@@ -18,6 +18,7 @@ var initCmdCfg struct {
 	outputConfigPath string
 	nodeAddresses    []string
 	nodeIds          []string
+	nodeZones        []string
 }
 
 var initCmd = &cobra.Command{
@@ -28,12 +29,23 @@ var initCmd = &cobra.Command{
 			log.Fatal("node-address and node-id must have the same length")
 		}
 
+		// Zones are all-or-nothing: a partially labeled cluster is almost
+		// always a forgotten flag, and --node-zone is positional like the rest.
+		if len(initCmdCfg.nodeZones) != 0 && len(initCmdCfg.nodeZones) != len(initCmdCfg.nodeIds) {
+			log.Fatal("node-zone must be given for every node or for none: it must have the same length as node-id")
+		}
+
 		config := cluster.CreateEmptyConfig()
 
 		for i := range initCmdCfg.nodeAddresses {
 			_, err := config.CreateNode(initCmdCfg.nodeIds[i], initCmdCfg.nodeAddresses[i])
 			if err != nil {
 				log.Fatal(err)
+			}
+			if len(initCmdCfg.nodeZones) != 0 {
+				if err := config.SetNodeZone(initCmdCfg.nodeIds[i], initCmdCfg.nodeZones[i]); err != nil {
+					log.Fatal(err)
+				}
 			}
 		}
 
@@ -54,6 +66,7 @@ var addNodeCmdCfg struct {
 	outputConfigPath string
 	nodeAddress      string
 	nodeId           string
+	zone             string
 }
 
 var addNodeCmd = &cobra.Command{
@@ -68,6 +81,11 @@ var addNodeCmd = &cobra.Command{
 		_, err = config.CreateNode(addNodeCmdCfg.nodeId, addNodeCmdCfg.nodeAddress)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if addNodeCmdCfg.zone != "" {
+			if err := config.SetNodeZone(addNodeCmdCfg.nodeId, addNodeCmdCfg.zone); err != nil {
+				log.Fatal(err)
+			}
 		}
 
 		config.IncrementVersion()
@@ -181,6 +199,7 @@ func init() {
 	panicIfNotNil(initCmd.MarkPersistentFlagRequired("node-address"))
 	initCmd.PersistentFlags().StringArrayVarP(&initCmdCfg.nodeIds, "node-id", "", nil, "Cluster node IDs, minimum 3")
 	panicIfNotNil(initCmd.MarkPersistentFlagRequired("node-id"))
+	initCmd.PersistentFlags().StringArrayVarP(&initCmdCfg.nodeZones, "node-zone", "", nil, "Cluster node zones (e.g. availability zones), in the same order as --node-id; all nodes or none (optional)")
 
 	// config add-node
 	configCmd.AddCommand(addNodeCmd)
@@ -191,6 +210,7 @@ func init() {
 	panicIfNotNil(addNodeCmd.MarkPersistentFlagRequired("node-address"))
 	addNodeCmd.PersistentFlags().StringVarP(&addNodeCmdCfg.nodeId, "node-id", "", "", "Cluster node ID")
 	panicIfNotNil(addNodeCmd.MarkPersistentFlagRequired("node-id"))
+	addNodeCmd.PersistentFlags().StringVarP(&addNodeCmdCfg.zone, "zone", "", "", "Zone (e.g. availability zone) of the node, used by zone-aware clients (optional)")
 
 	// config add-application
 	configCmd.AddCommand(addApplicationCmd)

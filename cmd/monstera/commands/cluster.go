@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -108,10 +110,53 @@ var bootstrapNodesCmd = &cobra.Command{
 	},
 }
 
+// defaultSetNodeZoneSequencePath is the default checkpoint path of a set-node-zone
+// sequence. Relabeling a node is repeatable (a -> b -> a), so the path is keyed by
+// everything that decides what the sequence does: the node, the zone, and the base
+// config it is pinned to. A checkpoint left over from an earlier relabeling can then
+// never be mistaken for the one being asked for now.
+func defaultSetNodeZoneSequencePath(base *cluster.Config, nodeId, zone string) string {
+	hash, err := base.Hash()
+	if err != nil {
+		log.Fatalf("hashing cluster config: %v", err)
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("monstera-set-node-zone-%s-%s-%s.json", pathSafe(nodeId), pathSafe(zone), hash[:12]))
+}
+
+// pathSafe replaces every character that is not safe in a file name component.
+func pathSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			return r
+		default:
+			return '_'
+		}
+	}, s)
+}
+
+// requireResumedMutation exits unless the checkpointed single-step sequence loaded
+// from seqPath consists of exactly the mutation the flags ask for. Resuming means
+// running the sequence as it was planned, so a checkpoint planned for other
+// parameters would make the command ignore its flags (and report them as applied).
+func requireResumedMutation(seq *control.Sequence, seqPath string, want control.Mutation) {
+	if len(seq.Steps) == 1 && len(seq.Steps[0].Mutations) == 1 && reflect.DeepEqual(seq.Steps[0].Mutations[0], want) {
+		return
+	}
+
+	planned := "no steps"
+	if len(seq.Steps) > 0 {
+		planned = seq.Steps[0].Description
+	}
+	log.Fatalf("checkpoint %s holds sequence %q (%s), which does not match the given flags; "+
+		"delete it, or pass a different --sequence", seqPath, seq.Name, planned)
+}
+
 var clusterAddNodeCmdCfg struct {
 	configPath   string
 	nodeId       string
 	nodeAddress  string
+	zone         string
 	sequencePath string
 	timeout      time.Duration
 }
@@ -122,7 +167,9 @@ var clusterAddNodeCmd = &cobra.Command{
 	Long: "Plans and runs an add-node control sequence over the admin plane: it installs a new " +
 		"cluster config (base version + 1, with the node added) on every existing node and " +
 		"bootstraps the new node. The new node process must already be running (blank data dir, with " +
-		"--listen) so the sequence can bootstrap it at its advertised address.\n\n" +
+		"--listen) so the sequence can bootstrap it at its advertised address. --zone optionally labels " +
+		"the node with its zone (e.g. an availability zone) so zone-aware clients can prefer it for " +
+		"follower reads.\n\n" +
 		"Progress is checkpointed to --sequence (a temp file keyed by node id if omitted); re-run " +
 		"with the same --config and --sequence to resume after an interruption.",
 	Run: func(cmd *cobra.Command, args []string) {
@@ -143,9 +190,15 @@ var clusterAddNodeCmd = &cobra.Command{
 			if err != nil {
 				log.Fatalf("loading sequence %s: %v", seqPath, err)
 			}
+			requireResumedMutation(seq, seqPath, control.Mutation{
+				Kind:        control.MutationAddNode,
+				NodeId:      clusterAddNodeCmdCfg.nodeId,
+				GrpcAddress: clusterAddNodeCmdCfg.nodeAddress,
+				Zone:        clusterAddNodeCmdCfg.zone,
+			})
 			log.Printf("Resuming sequence %q from %s (step %d/%d)", seq.Name, seqPath, seq.Cursor+1, len(seq.Steps))
 		} else {
-			seq, err = control.PlanAddNode(base, clusterAddNodeCmdCfg.nodeId, clusterAddNodeCmdCfg.nodeAddress)
+			seq, err = control.PlanAddNode(base, clusterAddNodeCmdCfg.nodeId, clusterAddNodeCmdCfg.nodeAddress, clusterAddNodeCmdCfg.zone)
 			if err != nil {
 				log.Fatalf("planning add-node: %v", err)
 			}
@@ -167,6 +220,75 @@ var clusterAddNodeCmd = &cobra.Command{
 			log.Fatalf("add-node failed: %v", err)
 		}
 		log.Printf("Node %q added; cluster is at version %d.", clusterAddNodeCmdCfg.nodeId, base.Version+1)
+	},
+}
+
+var setNodeZoneCmdCfg struct {
+	configPath   string
+	nodeId       string
+	zone         string
+	sequencePath string
+	timeout      time.Duration
+}
+
+var setNodeZoneCmd = &cobra.Command{
+	Use:   "set-node-zone",
+	Short: "Sets the zone label of a node of a running cluster via a control sequence",
+	Long: "Plans and runs a set-node-zone control sequence over the admin plane: it installs a new " +
+		"cluster config (base version + 1) in which the node carries the given zone label, on every " +
+		"node. Clients configured with a zone prefer replicas on nodes in the same zone for reads " +
+		"that allow followers. The label is advisory: it changes no replica placement, and nodes do " +
+		"not use it.\n\n" +
+		"--config is the pinned base of the sequence: when labeling several nodes, refresh it with " +
+		"`cluster get-config --out` between runs, otherwise the later run is refused as drift.\n\n" +
+		"Progress is checkpointed to --sequence (a temp file keyed by node id, zone and base config if " +
+		"omitted); re-run with the same --config and --sequence to resume after an interruption.",
+	Run: func(cmd *cobra.Command, args []string) {
+		base, err := cluster.LoadConfigFromFile(setNodeZoneCmdCfg.configPath)
+		if err != nil {
+			log.Fatalf("loading cluster config: %v", err)
+		}
+
+		seqPath := setNodeZoneCmdCfg.sequencePath
+		if seqPath == "" {
+			seqPath = defaultSetNodeZoneSequencePath(base, setNodeZoneCmdCfg.nodeId, setNodeZoneCmdCfg.zone)
+		}
+
+		var seq *control.Sequence
+		if _, statErr := os.Stat(seqPath); statErr == nil {
+			seq, err = control.LoadSequence(seqPath)
+			if err != nil {
+				log.Fatalf("loading sequence %s: %v", seqPath, err)
+			}
+			requireResumedMutation(seq, seqPath, control.Mutation{
+				Kind:   control.MutationSetNodeZone,
+				NodeId: setNodeZoneCmdCfg.nodeId,
+				Zone:   setNodeZoneCmdCfg.zone,
+			})
+			log.Printf("Resuming sequence %q from %s (step %d/%d)", seq.Name, seqPath, seq.Cursor+1, len(seq.Steps))
+		} else {
+			seq, err = control.PlanSetNodeZone(base, setNodeZoneCmdCfg.nodeId, setNodeZoneCmdCfg.zone)
+			if err != nil {
+				log.Fatalf("planning set-node-zone: %v", err)
+			}
+			seq.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := control.SaveSequence(seqPath, seq); err != nil {
+				log.Fatalf("saving sequence: %v", err)
+			}
+			log.Printf("Planned set-node-zone sequence at %s", seqPath)
+		}
+
+		admin := monsteragrpc.NewAdminClient()
+		defer admin.Close()
+
+		exec := control.NewExecutor(admin, base, seqPath, control.DefaultOptions())
+		ctx, cancel := context.WithTimeout(context.Background(), setNodeZoneCmdCfg.timeout)
+		defer cancel()
+
+		if err := exec.Run(ctx, seq); err != nil {
+			log.Fatalf("set-node-zone failed: %v", err)
+		}
+		log.Printf("Node %q is in zone %q; cluster is at version %d.", setNodeZoneCmdCfg.nodeId, setNodeZoneCmdCfg.zone, base.Version+1)
 	},
 }
 
@@ -376,8 +498,19 @@ func init() {
 	panicIfNotNil(clusterAddNodeCmd.MarkPersistentFlagRequired("node-id"))
 	clusterAddNodeCmd.PersistentFlags().StringVarP(&clusterAddNodeCmdCfg.nodeAddress, "node-address", "", "", "Advertised gRPC address (host:port) of the new node")
 	panicIfNotNil(clusterAddNodeCmd.MarkPersistentFlagRequired("node-address"))
+	clusterAddNodeCmd.PersistentFlags().StringVarP(&clusterAddNodeCmdCfg.zone, "zone", "", "", "Zone (e.g. availability zone) of the new node, used by zone-aware clients (optional)")
 	clusterAddNodeCmd.PersistentFlags().StringVarP(&clusterAddNodeCmdCfg.sequencePath, "sequence", "", "", "Path to checkpoint/resume the sequence (default: a temp file keyed by node id)")
 	clusterAddNodeCmd.PersistentFlags().DurationVarP(&clusterAddNodeCmdCfg.timeout, "timeout", "", 2*time.Minute, "Overall deadline for the sequence")
+
+	clusterCmd.AddCommand(setNodeZoneCmd)
+	setNodeZoneCmd.PersistentFlags().StringVarP(&setNodeZoneCmdCfg.configPath, "config", "", "", "Base Monstera cluster config path (the pinned base for the sequence)")
+	panicIfNotNil(setNodeZoneCmd.MarkPersistentFlagRequired("config"))
+	setNodeZoneCmd.PersistentFlags().StringVarP(&setNodeZoneCmdCfg.nodeId, "node-id", "", "", "ID of the node to label")
+	panicIfNotNil(setNodeZoneCmd.MarkPersistentFlagRequired("node-id"))
+	setNodeZoneCmd.PersistentFlags().StringVarP(&setNodeZoneCmdCfg.zone, "zone", "", "", "Zone (e.g. availability zone) of the node")
+	panicIfNotNil(setNodeZoneCmd.MarkPersistentFlagRequired("zone"))
+	setNodeZoneCmd.PersistentFlags().StringVarP(&setNodeZoneCmdCfg.sequencePath, "sequence", "", "", "Path to checkpoint/resume the sequence (default: a temp file keyed by node id, zone and base config)")
+	setNodeZoneCmd.PersistentFlags().DurationVarP(&setNodeZoneCmdCfg.timeout, "timeout", "", 2*time.Minute, "Overall deadline for the sequence")
 
 	clusterCmd.AddCommand(moveShardCmd)
 	moveShardCmd.PersistentFlags().StringVarP(&moveShardCmdCfg.configPath, "config", "", "", "Base Monstera cluster config path (the pinned base for the sequence)")

@@ -38,7 +38,10 @@ thread. Essentially, it gives you serializable transactions out of the box, whic
 with a simple and highly testable code.
 
 Reads are performed in parallel with updates or other reads. Reads can be optionally performed on follower replicas
-when stale data is acceptable, and there is a need to increase read throughput.
+when stale data is acceptable, and there is a need to increase read throughput. A client that knows its own
+zone (`ClientConfig.Zone`, matched against the `zone` label of cluster nodes, see
+[Cluster Configuration](/docs/cluster-config.md#zones)) tries replicas in its own zone first, which avoids
+cross-zone traffic for follower reads.
 
 For more information on how to design application cores see [Core Principles](/docs/core-principles.md).
 

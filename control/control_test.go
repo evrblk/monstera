@@ -159,7 +159,7 @@ func (f *fakeAdmin) version(addr string) int64 {
 
 func TestPlanAddNode(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	require.Equal(t, KindAddNode, seq.Kind)
@@ -172,7 +172,7 @@ func TestPlanAddNode(t *testing.T) {
 	require.Equal(t, []Gate{{Kind: GateConfigConverged}}, step.Gates)
 
 	// Determinism: same inputs -> byte-identical JSON (CreatedAt is left empty).
-	seq2, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq2, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 	b1, _ := json.Marshal(seq)
 	b2, _ := json.Marshal(seq2)
@@ -181,8 +181,204 @@ func TestPlanAddNode(t *testing.T) {
 
 func TestPlanAddNodeRejectsExisting(t *testing.T) {
 	base := baseConfig(t)
-	_, err := PlanAddNode(base, "node_1", "node_1")
+	_, err := PlanAddNode(base, "node_1", "node_1", "")
 	require.Error(t, err)
+}
+
+func TestPlanAddNodeWithZone(t *testing.T) {
+	base := baseConfig(t)
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "zone-a")
+	require.NoError(t, err)
+
+	require.Equal(t, []Mutation{{Kind: MutationAddNode, NodeId: "node_4", GrpcAddress: "node_4:9004", Zone: "zone-a"}}, seq.Steps[0].Mutations)
+
+	cfg, err := BuildStepConfig(base, seq, 0)
+	require.NoError(t, err)
+	n, err := cfg.GetNode("node_4")
+	require.NoError(t, err)
+	require.Equal(t, "zone-a", n.Zone())
+
+	// Without a zone the node carries no label.
+	seq, err = PlanAddNode(base, "node_4", "node_4:9004", "")
+	require.NoError(t, err)
+	cfg, err = BuildStepConfig(base, seq, 0)
+	require.NoError(t, err)
+	n, err = cfg.GetNode("node_4")
+	require.NoError(t, err)
+	require.Empty(t, n.Metadata)
+}
+
+func TestPlanSetNodeZone(t *testing.T) {
+	base := baseConfig(t)
+	seq, err := PlanSetNodeZone(base, "node_2", "zone-b")
+	require.NoError(t, err)
+
+	require.Equal(t, KindSetNodeZone, seq.Kind)
+	require.Equal(t, base.Version, seq.BaseVersion)
+	require.Len(t, seq.Steps, 1)
+	step := seq.Steps[0]
+	require.Equal(t, StepApplyConfig, step.Kind)
+	require.Equal(t, base.Version+1, step.Version)
+	require.Equal(t, []Mutation{{Kind: MutationSetNodeZone, NodeId: "node_2", Zone: "zone-b"}}, step.Mutations)
+	require.Equal(t, []Gate{{Kind: GateConfigConverged}}, step.Gates)
+
+	// Determinism: same inputs -> byte-identical JSON.
+	seq2, err := PlanSetNodeZone(base, "node_2", "zone-b")
+	require.NoError(t, err)
+	b1, _ := json.Marshal(seq)
+	b2, _ := json.Marshal(seq2)
+	require.Equal(t, string(b1), string(b2))
+
+	// Folding labels exactly that node, leaves the others alone and the base untouched.
+	cfg, err := BuildStepConfig(base, seq, 0)
+	require.NoError(t, err)
+	require.Equal(t, base.Version+1, cfg.Version)
+	for _, n := range cfg.Nodes {
+		if n.Id == "node_2" {
+			require.Equal(t, "zone-b", n.Zone())
+		} else {
+			require.Empty(t, n.Zone(), n.Id)
+		}
+	}
+	n, err := base.GetNode("node_2")
+	require.NoError(t, err)
+	require.Empty(t, n.Zone(), "base config must not be mutated by folding")
+}
+
+func TestPlanSetNodeZoneRelabel(t *testing.T) {
+	base := baseConfig(t)
+	require.NoError(t, base.SetNodeZone("node_1", "zone-a"))
+
+	seq, err := PlanSetNodeZone(base, "node_1", "zone-b")
+	require.NoError(t, err)
+	cfg, err := BuildStepConfig(base, seq, 0)
+	require.NoError(t, err)
+	n, err := cfg.GetNode("node_1")
+	require.NoError(t, err)
+	require.Equal(t, "zone-b", n.Zone())
+	require.Len(t, n.Metadata, 1, "relabeling replaces the label")
+}
+
+func TestPlanSetNodeZoneValidation(t *testing.T) {
+	base := baseConfig(t)
+	require.NoError(t, base.SetNodeZone("node_1", "zone-a"))
+
+	_, err := PlanSetNodeZone(base, "node_1", "zone-a")
+	require.ErrorContains(t, err, "nothing to change")
+
+	_, err = PlanSetNodeZone(base, "node_9", "zone-a")
+	require.Error(t, err, "unknown node")
+
+	_, err = PlanSetNodeZone(base, "node_1", "")
+	require.Error(t, err, "empty zone")
+
+	_, err = PlanSetNodeZone(base, "", "zone-a")
+	require.Error(t, err, "empty node id")
+}
+
+func TestExecutorSetNodeZone(t *testing.T) {
+	base := baseConfig(t)
+	seq, err := PlanSetNodeZone(base, "node_3", "zone-c")
+	require.NoError(t, err)
+
+	fa := newFakeAdmin()
+	for _, n := range base.Nodes {
+		fa.addProvisioned(n.GrpcAddress, proto.Clone(base).(*cluster.Config))
+	}
+
+	exec := NewExecutor(fa, base, filepath.Join(t.TempDir(), "seq.json"), testOpts())
+	require.NoError(t, exec.Run(context.Background(), seq))
+
+	require.Equal(t, StatusCompleted, seq.Status)
+	for _, addr := range []string{"node_1", "node_2", "node_3"} {
+		require.Equal(t, base.Version+1, fa.version(addr), "node %s", addr)
+		n, err := fa.nodes[addr].cfg.GetNode("node_3")
+		require.NoError(t, err)
+		require.Equal(t, "zone-c", n.Zone(), "node %s must have the label", addr)
+	}
+}
+
+// TestExecutorSecondSequenceFromStaleBaseIsRefused is the labeling workflow gone
+// wrong: two sequences are planned from the same base config file (the CLI never
+// rewrites it), so both target base.Version+1. Once the first is applied, the second
+// must be refused as drift, not reported as done because the versions match.
+func TestExecutorSecondSequenceFromStaleBaseIsRefused(t *testing.T) {
+	base := baseConfig(t)
+
+	fa := newFakeAdmin()
+	for _, n := range base.Nodes {
+		fa.addProvisioned(n.GrpcAddress, proto.Clone(base).(*cluster.Config))
+	}
+
+	first, err := PlanSetNodeZone(base, "node_1", "zone-a")
+	require.NoError(t, err)
+	require.NoError(t, NewExecutor(fa, base, filepath.Join(t.TempDir(), "first.json"), testOpts()).Run(context.Background(), first))
+
+	second, err := PlanSetNodeZone(base, "node_2", "zone-b")
+	require.NoError(t, err)
+	err = NewExecutor(fa, base, filepath.Join(t.TempDir(), "second.json"), testOpts()).Run(context.Background(), second)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "drift")
+	require.ErrorContains(t, err, "get-config")
+	require.Equal(t, StatusFailed, second.Status)
+
+	// Nothing from the refused sequence was applied anywhere.
+	for _, addr := range []string{"node_1", "node_2", "node_3"} {
+		n1, err := fa.nodes[addr].cfg.GetNode("node_1")
+		require.NoError(t, err)
+		require.Equal(t, "zone-a", n1.Zone(), "node %s keeps the first sequence's label", addr)
+		n2, err := fa.nodes[addr].cfg.GetNode("node_2")
+		require.NoError(t, err)
+		require.Empty(t, n2.Zone(), "node %s must not have the refused label", addr)
+	}
+
+	// Planned from the refreshed config (what get-config returns), it applies.
+	refreshed := proto.Clone(fa.nodes["node_1"].cfg).(*cluster.Config)
+	second, err = PlanSetNodeZone(refreshed, "node_2", "zone-b")
+	require.NoError(t, err)
+	require.NoError(t, NewExecutor(fa, refreshed, filepath.Join(t.TempDir(), "third.json"), testOpts()).Run(context.Background(), second))
+	for _, addr := range []string{"node_1", "node_2", "node_3"} {
+		n2, err := fa.nodes[addr].cfg.GetNode("node_2")
+		require.NoError(t, err)
+		require.Equal(t, "zone-b", n2.Zone(), "node %s", addr)
+	}
+}
+
+// TestExecutorNodeWithReorderedShardsIsNotDrift: a node that reloaded its config
+// from disk reports its shards in sorted order, while the config that was pushed
+// to it had them in fold order. Same content, so not drift.
+func TestExecutorNodeWithReorderedShardsIsNotDrift(t *testing.T) {
+	base := cluster.CreateEmptyConfig()
+	for _, id := range []string{"node_1", "node_2", "node_3"} {
+		_, err := base.CreateNode(id, id)
+		require.NoError(t, err)
+	}
+	a, err := base.CreateApplication("Core", "Core", 3)
+	require.NoError(t, err)
+	for _, bounds := range [][2]cluster.ShardKey{{0x00000000, 0x7fffffff}, {0x80000000, 0xffffffff}} {
+		s, err := base.CreateShard(a.Name, bounds[0], bounds[1], "")
+		require.NoError(t, err)
+		for _, id := range []string{"node_1", "node_2", "node_3"} {
+			_, err := base.CreateReplica(a.Name, s.Id, id)
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, base.Validate())
+
+	fa := newFakeAdmin()
+	for _, n := range base.Nodes {
+		reordered := proto.Clone(base).(*cluster.Config)
+		shards := reordered.Applications[0].Shards
+		shards[0], shards[1] = shards[1], shards[0]
+		fa.addProvisioned(n.GrpcAddress, reordered)
+	}
+
+	seq, err := PlanSetNodeZone(base, "node_1", "zone-a")
+	require.NoError(t, err)
+	require.NoError(t, NewExecutor(fa, base, filepath.Join(t.TempDir(), "seq.json"), testOpts()).Run(context.Background(), seq))
+	for _, addr := range []string{"node_1", "node_2", "node_3"} {
+		require.Equal(t, base.Version+1, fa.version(addr), "node %s", addr)
+	}
 }
 
 // moveBaseConfig is a 4-node config with one shard replicated on node_1/2/3;
@@ -338,7 +534,7 @@ func TestFoldReproducesConfig(t *testing.T) {
 
 func TestSequenceRoundTrip(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 	seq.CreatedAt = "2026-01-01T00:00:00Z"
 
@@ -351,7 +547,7 @@ func TestSequenceRoundTrip(t *testing.T) {
 
 func TestVerifyBaseMismatch(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	// Wrong version.
@@ -374,7 +570,7 @@ func TestVerifyBaseMismatch(t *testing.T) {
 
 func TestExecutorAddNode(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	fa := newFakeAdmin()
@@ -397,7 +593,7 @@ func TestExecutorAddNodeAlreadyBootstrapped(t *testing.T) {
 	// An operator manually bootstrapped the new node (at the target config) before
 	// running add-node. The executor must still complete cleanly.
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 	target, err := BuildStepConfig(base, seq, 0)
 	require.NoError(t, err)
@@ -423,7 +619,7 @@ func TestExecutorAddNodeAlreadyBootstrapped(t *testing.T) {
 // and calling Bootstrap.
 func TestExecutorBootingNodeNotBootstrapped(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	fa := newFakeAdmin()
@@ -447,7 +643,7 @@ func TestExecutorBootingNodeNotBootstrapped(t *testing.T) {
 
 func TestExecutorDriftRejection(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	fa := newFakeAdmin()
@@ -468,7 +664,7 @@ func TestExecutorDriftRejection(t *testing.T) {
 
 func TestExecutorResumeIdempotent(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 
 	// Simulate a crash after the step was fully applied but before the checkpoint:
@@ -490,7 +686,7 @@ func TestExecutorResumeIdempotent(t *testing.T) {
 
 func TestExecutorAlreadyCompletedIsNoop(t *testing.T) {
 	base := baseConfig(t)
-	seq, err := PlanAddNode(base, "node_4", "node_4:9004")
+	seq, err := PlanAddNode(base, "node_4", "node_4:9004", "")
 	require.NoError(t, err)
 	seq.Status = StatusCompleted
 	seq.Cursor = len(seq.Steps)

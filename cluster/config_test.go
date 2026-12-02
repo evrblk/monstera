@@ -1940,6 +1940,27 @@ func TestConfig_Hash(t *testing.T) {
 	require.NotEqual(t, h1, h4)
 }
 
+func TestConfig_Hash_IgnoresShardOrder(t *testing.T) {
+	c := newValidConfig(t)
+	want, err := c.Hash()
+	require.NoError(t, err)
+
+	// A config pushed with its shards in another order (e.g. split children
+	// appended at the end) has the same content, hence the same hash, as the
+	// sorted config a node reloads from disk.
+	shuffled := proto.Clone(c).(*Config)
+	shards := shuffled.Applications[0].Shards
+	shards[0], shards[1] = shards[1], shards[0]
+	require.NotEqual(t, c.Applications[0].Shards[0].Id, shards[0].Id)
+
+	got, err := shuffled.Hash()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// Hashing must not reorder the caller's config.
+	require.Equal(t, c.Applications[0].Shards[1].Id, shuffled.Applications[0].Shards[0].Id)
+}
+
 // newValidConfig builds a valid 3-node, single-application, two-shard config
 // (each shard fully replicated across the three nodes).
 func newValidConfig(t *testing.T) *Config {
@@ -2099,4 +2120,71 @@ func TestConfig_WriteConfigToFile_Atomic(t *testing.T) {
 
 	// Unsupported extension is still rejected.
 	require.Error(t, WriteConfigToFile(c, filepath.Join(dir, "cluster.txt")))
+}
+
+func TestNode_Zone(t *testing.T) {
+	require.Equal(t, "", (&Node{Id: "n"}).Zone())
+	require.Equal(t, "", (&Node{Id: "n", Metadata: []*Metadata{{Key: "rack", Value: "r1"}}}).Zone())
+	require.Equal(t, "us-west-2a", (&Node{
+		Id:       "n",
+		Metadata: []*Metadata{{Key: "rack", Value: "r1"}, {Key: MetadataKeyZone, Value: "us-west-2a"}},
+	}).Zone())
+}
+
+func TestConfig_SetNodeZone(t *testing.T) {
+	c := newValidConfig(t)
+
+	require.NoError(t, c.SetNodeZone("node_1", "zone-a"))
+	n, err := c.GetNode("node_1")
+	require.NoError(t, err)
+	require.Equal(t, "zone-a", n.Zone())
+
+	// Setting again replaces the label instead of adding a duplicate key.
+	require.NoError(t, c.SetNodeZone("node_1", "zone-b"))
+	n, err = c.GetNode("node_1")
+	require.NoError(t, err)
+	require.Equal(t, "zone-b", n.Zone())
+	require.Len(t, n.Metadata, 1)
+
+	// Other metadata on the node is preserved.
+	n2, err := c.GetNode("node_2")
+	require.NoError(t, err)
+	n2.Metadata = []*Metadata{{Key: "rack", Value: "r7"}}
+	require.NoError(t, c.SetNodeZone("node_2", "zone-c"))
+	require.Equal(t, "zone-c", n2.Zone())
+	require.Len(t, n2.Metadata, 2)
+	require.Equal(t, "rack", n2.Metadata[0].Key)
+
+	require.NoError(t, c.Validate())
+
+	require.Error(t, c.SetNodeZone("node_1", ""))
+	require.ErrorIs(t, c.SetNodeZone("missing", "zone-a"), errNodeNotFound)
+}
+
+func TestConfig_Validate_Zone(t *testing.T) {
+	c := newValidConfig(t)
+	n, err := c.GetNode("node_1")
+	require.NoError(t, err)
+
+	n.Metadata = []*Metadata{{Key: MetadataKeyZone, Value: "zone-a"}}
+	require.NoError(t, c.Validate())
+
+	n.Metadata = []*Metadata{{Key: MetadataKeyZone, Value: ""}}
+	err = c.Validate()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "empty zone metadata value for node id node_1")
+
+	// An empty value under any other key is not Monstera's business.
+	n.Metadata = []*Metadata{{Key: "rack", Value: ""}}
+	require.NoError(t, c.Validate())
+
+	// The label survives both config encodings.
+	require.NoError(t, c.SetNodeZone("node_1", "zone-a"))
+	data, err := WriteConfigToJson(c)
+	require.NoError(t, err)
+	got, err := LoadConfigFromJson(data)
+	require.NoError(t, err)
+	gn, err := got.GetNode("node_1")
+	require.NoError(t, err)
+	require.Equal(t, "zone-a", gn.Zone())
 }

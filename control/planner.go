@@ -15,11 +15,12 @@ const moveShardMaxLag = 0
 
 // PlanAddNode builds a one-step sequence that adds a node to the cluster. Adding a
 // node touches no replicas, so the single apply_config step's only gate is
-// config_converged. The node must not already exist in the base config.
+// config_converged. The node must not already exist in the base config. zone is
+// the node's optional zone label (empty for none).
 //
 // CreatedAt is left empty here so the planner is deterministic (same inputs →
 // byte-identical JSON); the caller stamps it at persist time.
-func PlanAddNode(base *cluster.Config, nodeId string, grpcAddress string) (*Sequence, error) {
+func PlanAddNode(base *cluster.Config, nodeId string, grpcAddress string, zone string) (*Sequence, error) {
 	if nodeId == "" || grpcAddress == "" {
 		return nil, fmt.Errorf("add-node requires a node id and grpc address")
 	}
@@ -50,6 +51,7 @@ func PlanAddNode(base *cluster.Config, nodeId string, grpcAddress string) (*Sequ
 						Kind:        MutationAddNode,
 						NodeId:      nodeId,
 						GrpcAddress: grpcAddress,
+						Zone:        zone,
 					},
 				},
 				Gates:  []Gate{{Kind: GateConfigConverged}},
@@ -60,6 +62,62 @@ func PlanAddNode(base *cluster.Config, nodeId string, grpcAddress string) (*Sequ
 
 	// Validate the whole plan at build time: each step yields a valid config and is
 	// a safe transition from the previous one.
+	if err := validateSequence(base, seq); err != nil {
+		return nil, err
+	}
+
+	return seq, nil
+}
+
+// PlanSetNodeZone builds a one-step sequence that sets the zone label of an
+// existing node (see cluster.MetadataKeyZone), for labeling nodes of a running
+// cluster. The label only steers clients' choice of replica for follower reads,
+// so the single apply_config step's only gate is config_converged. A plan that
+// would change nothing (the node already has this zone) is rejected: it would bump
+// the config version for no effect.
+func PlanSetNodeZone(base *cluster.Config, nodeId string, zone string) (*Sequence, error) {
+	if nodeId == "" || zone == "" {
+		return nil, fmt.Errorf("set-node-zone requires a node id and a zone")
+	}
+	node, err := base.GetNode(nodeId)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", nodeId, err)
+	}
+	if node.Zone() == zone {
+		return nil, fmt.Errorf("nothing to change: node %q already has zone %q", nodeId, zone)
+	}
+
+	hash, err := base.Hash()
+	if err != nil {
+		return nil, err
+	}
+
+	seq := &Sequence{
+		Name:        fmt.Sprintf("set-node-zone-%s", nodeId),
+		Kind:        KindSetNodeZone,
+		BaseVersion: base.Version,
+		BaseHash:    hash,
+		Cursor:      0,
+		Status:      StatusPending,
+		Steps: []*Step{
+			{
+				Index:       0,
+				Description: fmt.Sprintf("set zone of node %s to %s", nodeId, zone),
+				Kind:        StepApplyConfig,
+				Version:     base.Version + 1,
+				Mutations: []Mutation{
+					{
+						Kind:   MutationSetNodeZone,
+						NodeId: nodeId,
+						Zone:   zone,
+					},
+				},
+				Gates:  []Gate{{Kind: GateConfigConverged}},
+				Status: StatusPending,
+			},
+		},
+	}
+
 	if err := validateSequence(base, seq); err != nil {
 		return nil, err
 	}

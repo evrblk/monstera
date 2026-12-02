@@ -56,8 +56,8 @@ $ go tool github.com/evrblk/monstera/cmd/monstera
 * Code generation:
   * `monstera code generate` Generates stubs, core interfaces and adapters from `monstera.yaml` file.
 * Working with cluster configs (offline: edit a config file on disk):
-  * `monstera config init` Creates a new cluster config.
-  * `monstera config add-node` Adds a node to the cluster config.
+  * `monstera config init` Creates a new cluster config (optionally with node zones, `--node-zone`).
+  * `monstera config add-node` Adds a node to the cluster config (optionally with a zone, `--zone`).
   * `monstera config add-application` Adds an application to the cluster config.
 * Operating a running cluster (online: over the admin plane):
   * `monstera cluster bootstrap-node` Provisions a single unprovisioned node with its id and the
@@ -66,6 +66,8 @@ $ go tool github.com/evrblk/monstera/cmd/monstera
     at its advertised gRPC address.
   * `monstera cluster add-node` Adds a node to a running cluster (rolls the new config out to all nodes, 
     then bootstraps the newcomer).
+  * `monstera cluster set-node-zone` Sets the zone label of a node of a running cluster, used by
+    zone-aware clients to prefer same-zone replicas for follower reads.
   * `monstera cluster move-shard` Moves a shard replica from one node to another (add new replica, bake 
     until caught up, then remove the old one).
   * `monstera cluster split-shard` Splits an active shard into two children at a given key

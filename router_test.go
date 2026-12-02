@@ -335,4 +335,26 @@ func TestRouter_Nil(t *testing.T) {
 	require.ErrorIs(t, err, errRouteShardNotFound)
 	_, err = router.ListRoutableShards("app")
 	require.ErrorIs(t, err, errRouteApplicationNotFound)
+	require.Equal(t, "", router.nodeZone("node_1"))
+	require.False(t, router.hasZone("zone-a"))
+}
+
+// TestRouter_NodeZone checks the zone index: labeled nodes report their zone,
+// unlabeled and unknown nodes report "".
+func TestRouter_NodeZone(t *testing.T) {
+	cfg := routerTestConfig(routerTestShard("shrd_a", 0, 0xffffffff, cluster.ShardState_SHARD_STATE_ACTIVE, ""))
+	require.NoError(t, cfg.SetNodeZone("node_1", "zone-a"))
+	require.NoError(t, cfg.SetNodeZone("node_2", "zone-b"))
+	// node_3 stays unlabeled; node_4 does not exist.
+
+	router := NewRouter(cfg)
+	require.Equal(t, "zone-a", router.nodeZone("node_1"))
+	require.Equal(t, "zone-b", router.nodeZone("node_2"))
+	require.Equal(t, "", router.nodeZone("node_3"))
+	require.Equal(t, "", router.nodeZone("node_4"))
+
+	require.True(t, router.hasZone("zone-a"))
+	require.True(t, router.hasZone("zone-b"))
+	require.False(t, router.hasZone("zone-c"))
+	require.False(t, router.hasZone(""))
 }

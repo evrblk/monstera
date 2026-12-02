@@ -40,7 +40,7 @@ func TestAddNodeSequenceOverGrpc(t *testing.T) {
 	require.Equal(t, monstera.NodeStateUnprovisioned, node4.NodeState(), "node_4 must be unprovisioned before add-node")
 
 	// Plan and run add-node for node_4.
-	seq, err := control.PlanAddNode(base, "node_4", addrs[3])
+	seq, err := control.PlanAddNode(base, "node_4", addrs[3], "")
 	require.NoError(t, err)
 
 	exec := control.NewExecutor(admin, base, filepath.Join(t.TempDir(), "seq.json"),

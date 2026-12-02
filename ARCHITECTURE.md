@@ -37,6 +37,15 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   ClientConfig)`; `Start(ctx)` wires `provider.Watch(onConfig)` — each newer config is swapped in and
   pushed into the data plane via `transport.ClusterConfigConsumer.SetClusterConfig`. Public API is
   shard-key based: `Read/Update(ctx, appName, shardKey, ...)`, `ReadShard/UpdateShard(...shardId...)`.
+  **Zone-aware follower reads:** `ClientConfig.Zone` (a property of the process, so it lives on the
+  `Client` shared by all generated stubs — stubs and codegen know nothing about zones). For a read with
+  `allowReadFromFollowers`, `orderFollowerReadReplicas` puts replicas on nodes whose `zone` label equals
+  `Zone` first (shuffled), then all others (shuffled); a preference, never a filter. A follower-allowed
+  read moves to the next replica on ANY error (a node up but not READY answers `Unknown`; with a
+  deterministic first pick that would fail every read of its zone) and, when the context has a deadline,
+  gives each attempt an equal share of the time left (`readAttemptContext`), so a blackholed node cannot
+  eat the whole deadline. If all fail: `ErrAllReplicasFailed` wrapping the last error. Empty `Zone` = plain
+  shuffle. Updates and leader-only reads stay leader-first and unchanged (only dead/transient errors move on). `onConfig` warns if no node carries the client's zone (typo guard).
 - `config_provider.go` — `ClusterConfigProvider` (`Latest`, `Watch`, `Start`, `Stop`).
   `StaticClusterConfigProvider`; `PollingClusterConfigProvider(discovery, admin, opts)` polls
   `AdminPlane.GetClusterConfig` on candidate addresses (discovery ∪ nodes of held config) and adopts
@@ -46,7 +55,7 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 - `node.go` — `Node`: hosts replicas, `Read`/`Update` routing + leader forwarding, lifecycle +
   provisioning + reconciliation (see below). `replicaForShard` resolves the local replica by shard key
   against the node's OWN config (correct under config-version skew), else by shard id.
-- `router.go` — `Router`: immutable, index-backed routing view built from a `cluster.Config`
+- `router.go` — `Router` (also indexes node zones, unexported: `nodeZone(nodeId)`, `hasZone(zone)`): immutable, index-backed routing view built from a `cluster.Config`
   (`NewRouter`); safe for concurrent reads, swapped wholesale on config change.
   `FindShardByShardKey(app, cluster.ShardKey)` binary-searches its own sorted uint32 index of the
   routable (active|splitting) shards — routing does not depend on the config's slice order.
@@ -79,8 +88,12 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   caller-supplied id), `IncrementVersion`, `Hash()` (SHA-256 of proto), JSON round-trip with hex bounds
   (`ShortenBounds`, `MarshalJSON`). `WriteConfigToFile` is **atomic** (temp+fsync+rename).
   `KeyspacePerApplication = 1<<32`.
+  `Metadata` is otherwise opaque to Monstera, with one interpreted key: node metadata `zone`
+  (`MetadataKeyZone`, `Node.Zone()`, `Config.SetNodeZone`; `Validate` rejects an empty value). It is a node
+  attribute, never a replica one (a replica never leaves its node); only clients consume it, so
+  `ValidateTransition` has no rule for it.
 - `control/` — declarative reconfiguration sequences (see below): `sequence.go` (types + JSON
-  load/save), `planner.go` (`PlanAddNode`, `PlanMoveShard`, `PlanSplitShard`),
+  load/save), `planner.go` (`PlanAddNode`, `PlanSetNodeZone`, `PlanMoveShard`, `PlanSplitShard`),
   `fold.go` (re-derive per-step configs from pinned base), `executor.go`, `gates.go`.
 - `store/badger.go` — shared `BadgerStore` (one per node, all replicas). `BatchUpdate` = WriteBatch+Flush.
   `NewBadgerStore(DefaultOptions(dir).WithSyncWrites(bool))`.
@@ -109,9 +122,9 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   `ReadResponse[T]`, `UpdateRequest[T]`, `Update/ReadUnshardedRequest[T]`.
 - `rpc/codegen/` — codegen from `monstera.yaml`.
 - `cmd/monstera` — CLI: `code generate` (codegen; the old top-level `generate` command is gone) and
-  `cluster {bootstrap-node, bootstrap-nodes, add-node, move-shard, split-shard, get-config}`
-  (`commands/cluster.go`, drives the admin plane / `control` sequences; `add-node`/`move-shard`/`split-shard`
-  are plan+execute fused, resumable via `--sequence` checkpoint file).
+  `cluster {bootstrap-node, bootstrap-nodes, add-node, set-node-zone, move-shard, split-shard, get-config}`
+  (`commands/cluster.go`, drives the admin plane / `control` sequences; `add-node`/`set-node-zone`/`move-shard`/
+  `split-shard` are plan+execute fused, resumable via `--sequence` checkpoint file).
 - `transport/transport.go` — `DataPlane` + `AdminPlane` interfaces (former single `Transport`),
   `ClusterConfigConsumer` (optional data-plane capability), and DTOs: `ReadRequest` carries
   ApplicationName, ShardId, ShardKey+HasShardKey (`cluster.ShardKey`; on the wire an
@@ -228,12 +241,16 @@ workers cost nothing. Public docs: `docs/shard-workers.md`.
 ## Control plane: sequences (control/)
 
 - Model: a planner pins a base config (`BaseVersion` + `BaseHash`) and emits a `Sequence` of `Step`s,
-  each a small individually-safe list of `Mutation`s (`add_node`/`add_replica`/`remove_replica`) plus
+  each a small individually-safe list of `Mutation`s (`add_node`/`set_node_zone`/`add_replica`/`remove_replica`) plus
   `Gate`s (`config_converged`, `leader_elected`, `replica_caught_up{MaxLagEntries}`) and optional
   `PreActions` (`leadership_transfer`). Sequences never embed configs — each step's target is re-derived
   by folding mutations onto the base (`BuildStepConfig`); all generated ids are frozen at plan time
   (`deterministicReplicaId = sha256(baseHash|shardId|toNodeId)`), so resume is reproducible.
-- `PlanAddNode` = 1 step. `PlanMoveShard` = 3 steps: add replica on target (gates: leader elected +
+- `PlanAddNode` = 1 step (optional zone label). `PlanSetNodeZone` = 1 step (labels a live node; rejects a
+  no-op). The executor tells "node at current/target config" by `Config.Hash` (content; independent of shard
+  order), never by version alone: two sequences planned from one stale `--config` both target base+1, so a
+  version check would call the second one already applied. Mismatch at the same version = drift error
+  ("refresh with `cluster get-config`"). `PlanMoveShard` = 3 steps: add replica on target (gates: leader elected +
   caught up, MaxLag=0) → `bake` (soak `WaitFor`, config unchanged) → remove old replica (pre-action:
   transfer leadership off it). RF is preserved via a transient extra voter. `PlanSplitShard` = 4 steps:
   declare (config +1: parent active→splitting with ≥2 activating children; gates `config_converged` +

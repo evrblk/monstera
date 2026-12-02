@@ -19,9 +19,10 @@ import (
 
 // Sequence kinds.
 const (
-	KindAddNode    = "add_node"
-	KindMoveShard  = "move_shard"
-	KindSplitShard = "split_shard"
+	KindAddNode     = "add_node"
+	KindSetNodeZone = "set_node_zone"
+	KindMoveShard   = "move_shard"
+	KindSplitShard  = "split_shard"
 )
 
 // Step kinds.
@@ -34,6 +35,7 @@ const (
 // Mutation kinds.
 const (
 	MutationAddNode       = "add_node"
+	MutationSetNodeZone   = "set_node_zone" // set (or replace) a node's zone label
 	MutationAddReplica    = "add_replica"
 	MutationRemoveReplica = "remove_replica"
 	MutationSplitShard    = "split_shard"    // parent -> splitting + create activating children
@@ -72,7 +74,7 @@ const (
 // run == resume point), and status. It is the single source of truth for resume.
 type Sequence struct {
 	Name        string  `json:"name"`
-	Kind        string  `json:"kind"`         // add_node | move_shard | split_shard
+	Kind        string  `json:"kind"`         // add_node | set_node_zone | move_shard | split_shard
 	BaseVersion int64   `json:"base_version"` // version of the base config this plan derives from
 	BaseHash    string  `json:"base_hash"`    // hash of the base config (identity/integrity check)
 	CreatedAt   string  `json:"created_at"`   // RFC3339; stamped by the caller at persist time
@@ -103,9 +105,10 @@ type Step struct {
 // generated ids (e.g. a new replica id) are frozen here at plan time so folding
 // reproduces byte-identical configs on every run.
 type Mutation struct {
-	Kind            string `json:"kind"`                       // add_node | add_replica | remove_replica | split_shard | complete_split
-	NodeId          string `json:"node_id,omitempty"`          // add_node
+	Kind            string `json:"kind"`                       // add_node | set_node_zone | add_replica | remove_replica | split_shard | complete_split
+	NodeId          string `json:"node_id,omitempty"`          // add_node, set_node_zone
 	GrpcAddress     string `json:"grpc_address,omitempty"`     // add_node
+	Zone            string `json:"zone,omitempty"`             // add_node (optional), set_node_zone
 	ApplicationName string `json:"application_name,omitempty"` // replica ops, split_shard
 	ShardId         string `json:"shard_id,omitempty"`         // replica ops, split_shard/complete_split (the parent)
 	ReplicaId       string `json:"replica_id,omitempty"`       // replica ops (frozen at plan time)

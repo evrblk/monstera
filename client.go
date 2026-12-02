@@ -68,6 +68,14 @@ type ClientConfig struct {
 	// ErrPayloadTooLarge before any node is contacted. Zero or negative means the
 	// default (1 MiB).
 	MaxUpdatePayloadBytes int
+
+	// Zone is the zone (availability zone, rack, datacenter) of the process
+	// running this client, matched against the nodes' zone label
+	// (cluster.MetadataKeyZone). If non-empty, reads that allow followers try
+	// replicas on nodes in the same zone first and fall back to the other
+	// replicas; this saves cross-zone traffic and latency. Empty means no zone
+	// preference. Updates and reads that do not allow followers are not affected.
+	Zone string
 }
 
 // DefaultClientConfig returns a ClientConfig with sensible defaults.
@@ -188,10 +196,18 @@ func (c *Client) Start(ctx context.Context) error {
 // onConfig adopts a new cluster config: it swaps the routing config and pushes it
 // into the data plane (if the data plane resolves addresses from a config).
 func (c *Client) onConfig(cfg *cluster.Config) {
+	router := NewRouter(cfg)
+
 	c.mu.Lock()
 	c.clusterConfig = cfg
-	c.router = NewRouter(cfg)
+	c.router = router
 	c.mu.Unlock()
+
+	// A zone that no node carries (usually a typo) silently turns the zone
+	// preference into a plain random choice, so say so.
+	if c.config.Zone != "" && cfg != nil && !router.hasZone(c.config.Zone) {
+		log.Printf("Monstera Client: no node in cluster config version %d has zone %q; reads will not prefer a zone", cfg.Version, c.config.Zone)
+	}
 
 	if cc, ok := c.trans.(transport.ClusterConfigConsumer); ok {
 		cc.SetClusterConfig(cfg)
@@ -324,7 +340,7 @@ func (c *Client) Read(ctx context.Context, applicationName string, shardKey clus
 		return nil, err
 	}
 
-	return c.readShard(ctx, applicationName, shard, shardKey, true, allowReadFromFollowers, payload)
+	return c.readShard(ctx, router, applicationName, shard, shardKey, true, allowReadFromFollowers, payload)
 }
 
 // ReadShard sends a read request directly to the specified shard by ID,
@@ -343,15 +359,19 @@ func (c *Client) ReadShard(ctx context.Context, applicationName string, shardId 
 		return nil, err
 	}
 
-	return c.readShard(ctx, applicationName, shard, 0, false, allowReadFromFollowers, payload)
+	return c.readShard(ctx, router, applicationName, shard, 0, false, allowReadFromFollowers, payload)
 }
 
 // readShard tries each replica in turn, retrying transient errors on the same
-// replica up to MaxRetriesOnSingleReplica times before moving to the next.
-func (c *Client) readShard(ctx context.Context, applicationName string, shard *cluster.Shard, shardKey cluster.ShardKey, hasShardKey bool, allowReadFromFollowers bool, payload []byte) (*ClientResponse, error) {
+// replica up to MaxRetriesOnSingleReplica times before moving to the next. A read
+// that must go to the leader returns any error that is not about the replica being
+// dead; a read that allows followers moves on to the next replica on any error. router
+// is the routing snapshot the shard was resolved from; it supplies the nodes'
+// zones for ordering follower reads.
+func (c *Client) readShard(ctx context.Context, router *Router, applicationName string, shard *cluster.Shard, shardKey cluster.ShardKey, hasShardKey bool, allowReadFromFollowers bool, payload []byte) (*ClientResponse, error) {
 	var replicas []*cluster.Replica
 	if allowReadFromFollowers {
-		replicas = c.shuffleReplicas(shard.Replicas)
+		replicas = c.orderFollowerReadReplicas(router, shard.Replicas)
 	} else {
 		replicas = c.shuffleReplicasAndLeaderFirst(shard.Replicas)
 	}
@@ -366,31 +386,93 @@ func (c *Client) readShard(ctx context.Context, applicationName string, shard *c
 		Hops:                   0,
 	}
 
-	for _, r := range replicas {
-		for range c.config.MaxRetriesOnSingleReplica {
-			resp, err := c.trans.Read(ctx, r.NodeId, req)
-			if err != nil {
-				if isErrorRetryableOnTheSameReplica(err) {
-					time.Sleep(c.config.ReadRetryDelay)
-					continue
-				}
+	// lastErr is the last error of a replica a follower-allowed read moved past.
+	var lastErr error
 
-				if isErrorForDeadReplica(err) {
-					break
-				}
+	for i, r := range replicas {
+		attemptCtx, cancel := c.readAttemptContext(ctx, allowReadFromFollowers, len(replicas)-i)
+		resp, moveOn, err := c.readReplica(attemptCtx, r, req)
+		cancel()
 
-				// Some other error, not retryable
-				return nil, fmt.Errorf("monsteraClient.Read: %v", err)
-			}
-
+		if err == nil {
 			return &ClientResponse{Data: resp.Payload}, nil
 		}
 
-		// All retries failed, or a replica is dead, try next replica
-		continue
+		if allowReadFromFollowers {
+			// Any replica can serve this read, so a replica that fails in whatever way
+			// (down, not ready yet, a config version behind, unresponsive) just means
+			// the next one is tried. This is what keeps a replica that is always the
+			// first choice, as the one in the client's zone is, from failing every
+			// read that would succeed elsewhere. If the caller's own context is done
+			// the other replicas could not succeed either.
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w: %w", ErrAllReplicasFailed, ctx.Err())
+			}
+			lastErr = err
+			continue
+		}
+
+		if moveOn {
+			// All retries failed, or a replica is dead, try next replica
+			continue
+		}
+
+		// Some other error, not retryable
+		return nil, fmt.Errorf("monsteraClient.Read: %v", err)
 	}
 
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w: last error: %v", ErrAllReplicasFailed, lastErr)
+	}
 	return nil, ErrAllReplicasFailed
+}
+
+// readReplica sends the read to one replica, retrying transient errors on it up
+// to MaxRetriesOnSingleReplica times. On failure it returns the replica's error,
+// and moveOn reports whether it is one that always means "try the next replica"
+// (the replica is dead, or kept failing transiently) rather than a real error.
+func (c *Client) readReplica(ctx context.Context, r *cluster.Replica, req *transport.ReadRequest) (resp *transport.ReadResponse, moveOn bool, err error) {
+	err = ErrAllReplicasFailed // only returned if no attempt is allowed at all
+	for range c.config.MaxRetriesOnSingleReplica {
+		resp, err = c.trans.Read(ctx, r.NodeId, req)
+		if err == nil {
+			return resp, false, nil
+		}
+
+		if isErrorRetryableOnTheSameReplica(err) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(c.config.ReadRetryDelay):
+			}
+			continue
+		}
+
+		return nil, isErrorForDeadReplica(err), err
+	}
+
+	return nil, true, err
+}
+
+// readAttemptContext bounds one replica's share of a follower-allowed read. A
+// replica that accepts the request and never answers (a blackholed node) would
+// otherwise use up the caller's whole deadline and starve the replicas behind it;
+// so with a deadline the attempt gets an equal share of the time left among the
+// replicas still to try (remaining, this one included), and the last one gets all
+// of it. Without a deadline, or for a read that must go to the leader, the
+// context is returned unchanged.
+func (c *Client) readAttemptContext(ctx context.Context, allowReadFromFollowers bool, remaining int) (context.Context, context.CancelFunc) {
+	if !allowReadFromFollowers || remaining <= 1 {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	budget := time.Until(deadline) / time.Duration(remaining)
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // Update routes a write request to the shard responsible for shardKey.
@@ -482,6 +564,29 @@ func (c *Client) ListShards(applicationName string) ([]*cluster.Shard, error) {
 		return nil, ErrNoClusterConfig
 	}
 	return router.ListRoutableShards(applicationName)
+}
+
+// orderFollowerReadReplicas returns the candidate order for a read that may be
+// served by any replica. Without a client zone it is a uniformly random order.
+// With one, replicas on nodes in the client's zone come first and all other
+// replicas (including those on nodes without a zone label) follow, each group in
+// random order. It is a preference only: every replica stays a candidate.
+func (c *Client) orderFollowerReadReplicas(router *Router, replicas []*cluster.Replica) []*cluster.Replica {
+	if c.config.Zone == "" {
+		return c.shuffleReplicas(replicas)
+	}
+
+	local := make([]*cluster.Replica, 0, len(replicas))
+	other := make([]*cluster.Replica, 0, len(replicas))
+	for _, r := range replicas {
+		if router.nodeZone(r.NodeId) == c.config.Zone {
+			local = append(local, r)
+		} else {
+			other = append(other, r)
+		}
+	}
+
+	return append(c.shuffleReplicas(local), c.shuffleReplicas(other)...)
 }
 
 // shuffleReplicas returns a randomly ordered copy of replicas.

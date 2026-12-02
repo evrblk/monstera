@@ -84,14 +84,31 @@ func TestClient_pruneReplicaStates(t *testing.T) {
 }
 
 // recordingDataPlane is a no-op transport.DataPlane that counts Read/Update
-// calls, so a test can assert whether a request reached the transport.
+// calls, so a test can assert whether a request reached the transport. It also
+// records the node of every Read, in call order, and can fail reads on chosen nodes.
 type recordingDataPlane struct {
 	reads   int
 	updates int
+
+	// readNodes lists the target node of every Read, in call order.
+	readNodes []string
+	// readErrs maps a node id to the error its Reads fail with.
+	readErrs map[string]error
+	// blockedNodes lists nodes that accept a Read and never answer: it blocks
+	// until the context is done.
+	blockedNodes map[string]bool
 }
 
 func (r *recordingDataPlane) Read(ctx context.Context, nodeId string, req *transport.ReadRequest) (*transport.ReadResponse, error) {
 	r.reads++
+	r.readNodes = append(r.readNodes, nodeId)
+	if r.blockedNodes[nodeId] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if err := r.readErrs[nodeId]; err != nil {
+		return nil, err
+	}
 	return &transport.ReadResponse{Payload: []byte("ok")}, nil
 }
 

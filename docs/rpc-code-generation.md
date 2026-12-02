@@ -96,7 +96,8 @@ type alias. Both rules (and the overall manifest shape, including unknown keys f
 `monstera code generate` before any file is written. `sharded: true` means the request is routed to a single shard by its shard key 
 (see below); `sharded: false` is for cluster-wide or fan-out operations that target a shard by id explicitly. Read 
 methods can also set `allow_read_from_followers: true` to allow serving them from follower replicas when slightly stale 
-data is acceptable.
+data is acceptable. If the Monstera client the stub wraps has a zone (`ClientConfig.Zone`), such reads prefer replicas in that
+zone (see [Cluster Configuration](/docs/cluster-config.md#zones)); stubs and generated code do not change.
 
 This config will generate:
 

@@ -705,3 +705,35 @@ func TestBadgerStore_DeletePrefixDoesNotBlockOtherWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 }
+
+func TestBadgerStore_Sync(t *testing.T) {
+	t.Run("in-memory is a no-op", func(t *testing.T) {
+		s, err := NewBadgerInMemoryStore()
+		require.NoError(t, err)
+		defer s.Close()
+
+		require.NoError(t, s.Sync())
+	})
+
+	t.Run("on-disk keeps committed data across reopen", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := NewBadgerStore(DefaultOptions(dir))
+		require.NoError(t, err)
+
+		txn := s.Update()
+		require.NoError(t, txn.Set([]byte("k"), []byte("v")))
+		require.NoError(t, txn.Commit())
+		require.NoError(t, s.Sync())
+		s.Close()
+
+		s, err = NewBadgerStore(DefaultOptions(dir))
+		require.NoError(t, err)
+		defer s.Close()
+
+		view := s.View()
+		defer view.Discard()
+		v, err := view.Get([]byte("k"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), v)
+	})
+}

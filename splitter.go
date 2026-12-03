@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sort"
 	"time"
@@ -38,7 +39,7 @@ import (
 // predates the splitting config), it restarts the affected child's seed from
 // a fresh parent snapshot at a later base index.
 type splitter struct {
-	parent   *replica
+	parent   splitParent
 	coreType CoreType
 	children []*splitChild
 	factory  func(*cluster.Shard, *cluster.Replica) ApplicationCore
@@ -53,6 +54,18 @@ type splitter struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// splitParent is the part of the parent replica the splitter reads: its log, its
+// snapshots, how far it has applied and whether (and where) it froze.
+type splitParent interface {
+	GetShardId() string
+	GetRaftStats() raft.RaftStats
+	GetLogEntry(index uint64) (raft.LogEntry, error)
+	TakeAndOpenSnapshot() (raft.SnapshotMetadata, io.ReadCloser, error)
+	frozenAt() uint64
+}
+
+var _ splitParent = (*replica)(nil)
 
 // splitChild is one co-located dormant child the splitter seeds.
 type splitChild struct {
@@ -81,7 +94,7 @@ const splitterPollInterval = 50 * time.Millisecond
 // batch (one AppendEntries call / one catchUpIndex write).
 const splitterBatchSize = 256
 
-func newSplitter(parent *replica, coreType CoreType, children []*splitChild,
+func newSplitter(parent splitParent, coreType CoreType, children []*splitChild,
 	factory func(*cluster.Shard, *cluster.Replica) ApplicationCore, promote func() error, logger *log.Logger) *splitter {
 	// Sort children by lower bound so routing can mirror FindShardByShardKey.
 	sort.Slice(children, func(i, j int) bool {
@@ -136,15 +149,15 @@ func (s *splitter) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			s.logger.Printf("split seeding of shard %s: %v (will retry)", s.parent.shardId, err)
+			s.logger.Printf("split seeding of shard %s: %v (will retry)", s.parent.GetShardId(), err)
 		} else if m := s.parent.frozenAt(); m > 0 {
 			// The CUTOFF applied at m: drain the seed to exactly m, finalize
 			// the children's Raft state, and promote them in place.
 			done, err := s.finalize(m)
 			if err != nil {
-				s.logger.Printf("split finalization of shard %s: %v (will retry)", s.parent.shardId, err)
+				s.logger.Printf("split finalization of shard %s: %v (will retry)", s.parent.GetShardId(), err)
 			} else if done {
-				s.logger.Printf("Split of shard %s finalized at cutoff index %d; children promoted", s.parent.shardId, m)
+				s.logger.Printf("Split of shard %s finalized at cutoff index %d; children promoted", s.parent.GetShardId(), m)
 				return
 			}
 		}
@@ -421,11 +434,11 @@ func (s *splitter) copyRange(from, to uint64) error {
 				if owner == nil {
 					// The children partition the parent's range and the key was
 					// routed to the parent: this cannot happen on a valid config.
-					panic(fmt.Sprintf("split seeding of shard %s: no child owns shard key %d", s.parent.shardId, cmd.ShardKey))
+					panic(fmt.Sprintf("split seeding of shard %s: no child owns shard key %d", s.parent.GetShardId(), cmd.ShardKey))
 				}
 				entries = append(entries, routed{index: i, owner: owner, data: e.Data})
 			default:
-				panic(fmt.Sprintf("split seeding of shard %s: unknown command routing %v at index %d", s.parent.shardId, cmd.Routing, i))
+				panic(fmt.Sprintf("split seeding of shard %s: unknown command routing %v at index %d", s.parent.GetShardId(), cmd.Routing, i))
 			}
 
 		default:
@@ -442,6 +455,21 @@ func (s *splitter) copyRange(from, to uint64) error {
 	}
 
 	for _, ch := range s.children {
+		// What the child core already holds is told by its own applied index, not
+		// by the recorded progress: the progress is written after a batch, so a
+		// crash (or a failed progress write) in between leaves the core ahead of
+		// it, and the batch is then offered again. A restored core's index never
+		// exceeds the seed's progress — the base it was restored from is at or past
+		// every index copied before.
+		var childApplied uint64
+		if s.coreType == CoreTypePersistedExclusive {
+			applied, err := ch.core.AppliedIndex()
+			if err != nil {
+				return fmt.Errorf("reading the applied index of the core of child %s: %w", ch.shard.Id, err)
+			}
+			childApplied = applied
+		}
+
 		batch := make([]raft.SeedEntry, 0, len(entries))
 		for _, e := range entries {
 			if e.index <= ch.seeded {
@@ -457,6 +485,9 @@ func (s *splitter) copyRange(from, to uint64) error {
 
 			case CoreTypePersistedExclusive:
 				if e.data != nil && (e.owner == nil || e.owner == ch) {
+					if e.index <= childApplied {
+						continue // the child core already holds this update
+					}
 					cmd, err := s.codec.Decode(e.data)
 					if err != nil {
 						return err
@@ -467,9 +498,10 @@ func (s *splitter) copyRange(from, to uint64) error {
 					// before the child's raft instance exists at all), so
 					// it has no node/shard/replica identity to tag a core-log
 					// line with; the logger is discarded rather than wired
-					// to any sink.
+					// to any sink. A seeded child continues the parent's log
+					// index space, so the parent's index is the entry's index.
 					seedLogger, _ := newCoreLogger()
-					if _, err := ch.core.Update(cmd.Payload, seedLogger); err != nil {
+					if _, err := ch.core.Update(e.index, cmd.Payload, seedLogger); err != nil {
 						panic(fmt.Sprintf("split catch-up of child %s: core.Update failed at parent index %d: %v", ch.shard.Id, e.index, err))
 					}
 				}

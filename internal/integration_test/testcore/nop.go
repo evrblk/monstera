@@ -17,9 +17,11 @@ func (NopCore) Read(req []byte, log *slog.Logger) (*monstera.ReadResponse, error
 	return &monstera.ReadResponse{}, nil
 }
 
-func (NopCore) Update(req []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (NopCore) Update(index uint64, req []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	return &monstera.UpdateResponse{}, nil
 }
+
+func (NopCore) AppliedIndex() (uint64, error) { return 0, nil }
 
 func (NopCore) Snapshot() monstera.ApplicationCoreSnapshot { return NopSnapshot{} }
 

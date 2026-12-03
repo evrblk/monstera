@@ -19,6 +19,10 @@ func NewMyCoreValidatingCore(core MyCoreCoreApi) *MyCoreValidatingCore {
 	return &MyCoreValidatingCore{core: core}
 }
 
+func (v *MyCoreValidatingCore) AppliedIndex() (uint64, error) {
+	return v.core.AppliedIndex()
+}
+
 func (v *MyCoreValidatingCore) Snapshot() monstera.ApplicationCoreSnapshot {
 	return v.core.Snapshot()
 }

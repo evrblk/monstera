@@ -47,6 +47,13 @@ func generateValidatingCore(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 
 	recv := Id("v").Op("*").Id(validatingName)
 
+	f.Func().Params(recv).Id("AppliedIndex").Params().Params(
+		Uint64(), Error(),
+	).Block(
+		Return(Id("v").Dot(coreVarName).Dot("AppliedIndex").Call()),
+	)
+	f.Line()
+
 	f.Func().Params(recv).Id("Snapshot").Params().Params(
 		Qual(monsteraPkg, "ApplicationCoreSnapshot"),
 	).Block(

@@ -511,7 +511,7 @@ func (s *MyStubNonclusteredStub) Start() {
 			Propose: func(ctx context.Context, rpcRequest []byte, key cluster.ShardKey, hasKey bool) ([]byte, error) {
 				adapter.mu.Lock()
 				defer adapter.mu.Unlock()
-				resp, err := coreAdapter.Update(rpcRequest, s.logger)
+				resp, err := coreAdapter.Update(0, rpcRequest, s.logger)
 				if err != nil {
 					return nil, err
 				}

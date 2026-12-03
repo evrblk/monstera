@@ -118,6 +118,10 @@ Start with `CoreTypePersistedExclusive` unless you know your state comfortably f
 shard-unique prefix keeps cores independent, and the shared Badger instance keeps resource usage sane
 (one database per node, many cores per process).
 
+A persisted core has one extra obligation: it records, **atomically with every update**, the Raft log index of that
+update, and reports it through `AppliedIndex()`. Without it a restart would apply updates twice — see
+[Step 5](#step-5-update-methods) and [Replay after a restart](#replay-after-a-restart).
+
 ## Step 4: The Core struct and its tables
 
 A core is a plain Go struct. It is constructed per replica by your factory function (Step 8) and receives everything
@@ -125,7 +129,7 @@ it needs explicitly — the shared store, its shard-unique prefix, and its shard
 
 ```go
 type Core struct {
-    badgerStore *store.BadgerStore
+    badgerStore *honey.AppliedStore // the store, with every write tied to its log index (Step 5)
 
     shardPrefix     []byte // shard-unique key prefix (derived from shard id)
     shardLowerBound []byte // shard's key range, drives bounds-filtered Restore
@@ -139,7 +143,7 @@ var _ coreapis.GrackleNamespacesCoreApi = &Core{} // compile-time check
 
 func NewCore(badgerStore *store.BadgerStore, shardPrefix, lowerBound, upperBound []byte) *Core {
     return &Core{
-        badgerStore:     badgerStore,
+        badgerStore:     honey.NewAppliedStore(badgerStore, shardPrefix),
         shardPrefix:     shardPrefix,
         shardLowerBound: lowerBound,
         shardUpperBound: upperBound,
@@ -177,7 +181,7 @@ like single-user logic:
 
 ```go
 func (c *Core) CreateNamespace(req *coreapis.CreateNamespaceRequest, log *slog.Logger) (*coreapis.CreateNamespaceResponse, error) {
-    txn := c.badgerStore.Update()
+    txn := c.badgerStore.Update(req.Index) // the log index is committed together with everything below
     defer txn.Discard()
 
     // Invariant: unique name per account
@@ -224,6 +228,11 @@ The patterns to internalize:
   request (Principle 1). Since the core is the only place that can check uniqueness transactionally, handle the 
   (rare) collision as an application error — Grackle returns an internal `IDCollision` code that the front handler
   retries with a freshly generated id, never surfacing it to clients.
+* **A persisted core commits the log index with the update.** `req.Index` is the Raft log index of the entry that
+  carries the update. Write it in the *same* transaction as the update's effects (`honey.AppliedStore.Update(index)`
+  does this for a Badger core, and is the only way it hands out a write transaction), and make one update commit
+  exactly one transaction. Never commit the effects first and the index afterwards: a crash between the two
+  applies the update again after the restart. See [Replay after a restart](#replay-after-a-restart).
 * **Use the transaction for invariants.** Uniqueness via index lookups, per-unit limits via counter rows updated in
   the same transaction, foreign-key-like checks by reading the parent row. This transactionality is the whole point
   of colocating a unit of work on one shard — use it.
@@ -235,6 +244,35 @@ The patterns to internalize:
 
 Updates may also attach `Events` to the response — they are published to the Monstera pub/sub bus after the update
 is applied and are the only sanctioned way for a core to "notify" the outside world.
+
+### Replay after a restart
+
+Raft keeps no durable record of what the state machine has applied. After a restart it replays the committed log from
+its last snapshot — or from the very first entry when no snapshot was taken yet — into `Update`. An in-memory core
+is rebuilt from that snapshot first, so the replay is exactly what it is missing. A persisted core is **not**
+restored from the snapshot (its store is already current), so the replay arrives at a core that holds the effects of
+most of those entries already, and applying them again would corrupt it: counters count twice, deletes remove rows a
+later update created.
+
+The contract that prevents it:
+
+* `Update(index, req, log)` is told the log index of the entry. Indexes strictly increase.
+* `AppliedIndex()` returns the index of the last update whose effects the core holds durably, `0` when there is
+  none. The framework reads it once, when the replica starts, and skips every replayed update at or below it
+  without calling the core (counted in `monstera_raft_replayed_updates_skipped_total`).
+* For that to be exact, **the index and the effects must become durable together**: the same transaction, never one
+  before the other. An update that commits nothing (it hit an application error, or changed nothing) records nothing,
+  and that is correct — replaying it changes nothing either.
+* An in-memory core keeps nothing across restarts and returns `0`. A core restored from the snapshot on start that
+  reports a non-zero index fails to start: the index would describe state that was just replaced.
+
+Recording the index with the effects is not enough if the store can come back older than a snapshot. After a power
+loss a persisted core may have lost its most recent writes (they were in the operating system's cache, not on disk),
+and Raft repairs that by replaying the log — but only from the latest snapshot, because it discards the entries a
+snapshot covers. So a persisted core must make its state durable (fsync) by the time the snapshot's `Write` returns,
+and the restored state by the time `Restore` returns. A core that implements `AppliedIndex` correctly but leaves the
+fsync out loses data silently after a power loss. `honey.Snapshot.Write` and `honey.RestoreSnapshot` do it with
+`BadgerStore.Sync`; a core that does not use them must do the equivalent, unless its store syncs every commit.
 
 ## Step 6: Read methods
 

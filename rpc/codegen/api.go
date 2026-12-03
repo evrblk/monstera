@@ -53,6 +53,7 @@ func GenerateCoreApis(cfg *MonsteraYaml) (string, error) {
 func generateCoreApi(f *File, core *MonsteraCore) {
 	apiName := core.Name + "CoreApi"
 	f.Type().Id(apiName).InterfaceFunc(func(g *Group) {
+		g.Id("AppliedIndex").Params().Params(Uint64(), Error())
 		g.Id("Snapshot").Params().Qual(monsteraPkg, "ApplicationCoreSnapshot")
 		g.Id("Restore").Params(Id("readers").Op("...").Qual("io", "ReadCloser")).Error()
 		g.Id("Close").Params()

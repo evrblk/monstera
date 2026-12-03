@@ -51,7 +51,7 @@ func TestInMemoryPlaygroundCore_Update(t *testing.T) {
 
 	request := createRequestBytes(key, value)
 
-	result, err := core.Update(request, slog.Default())
+	result, err := core.Update(0, request, slog.Default())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -65,7 +65,7 @@ func TestInMemoryPlaygroundCore_Update(t *testing.T) {
 	newValue := "updated value"
 	request = createRequestBytes(key, newValue)
 
-	result, err = core.Update(request, slog.Default())
+	result, err = core.Update(0, request, slog.Default())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -169,7 +169,7 @@ func TestInMemoryPlaygroundCore_Integration(t *testing.T) {
 	// Update
 	request := createRequestBytes(key, value)
 
-	result, err := core.Update(request, slog.Default())
+	result, err := core.Update(0, request, slog.Default())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, value, string(result.Data), "Update failed: expected %s, got %s", value, string(result.Data))
@@ -177,7 +177,7 @@ func TestInMemoryPlaygroundCore_Integration(t *testing.T) {
 	// Read
 	keyBytes := createKeyBytes(key)
 
-	result, err = core.Update(request, slog.Default())
+	result, err = core.Update(0, request, slog.Default())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, value, string(result.Data), "Read failed: expected %s, got %s", value, string(result.Data))
@@ -240,7 +240,7 @@ func TestInMemoryPlaygroundCore_MultipleUpdates(t *testing.T) {
 	for key, value := range testData {
 		request := createRequestBytes(key, value)
 
-		result, err := core.Update(request, slog.Default())
+		result, err := core.Update(0, request, slog.Default())
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Equal(t, value, string(result.Data), "Update failed for key %d: expected %s, got %s", key, value, string(result.Data))
@@ -273,7 +273,7 @@ func newPlaygroundCore(coreType monstera.CoreType, s *store.BadgerStore, shard s
 	case monstera.CoreTypeInMemory:
 		return NewBoundedInMemoryPlaygroundCore(lower, upper)
 	case monstera.CoreTypePersistedShared:
-		return NewSharedPlaygroundCore(s, lower, upper)
+		return NewSharedPlaygroundCore(s, shard, lower, upper)
 	case monstera.CoreTypePersistedExclusive:
 		return NewExclusivePlaygroundCore(s, shard, lower, upper)
 	}
@@ -298,7 +298,7 @@ func readValue(t *testing.T, core monstera.ApplicationCore, key uint64) string {
 
 func updateValue(t *testing.T, core monstera.ApplicationCore, key uint64, value string) {
 	t.Helper()
-	resp, err := core.Update(createRequestBytes(key, value), slog.Default())
+	resp, err := core.Update(0, createRequestBytes(key, value), slog.Default())
 	require.NoError(t, err)
 	require.Equal(t, value, string(resp.Data))
 }

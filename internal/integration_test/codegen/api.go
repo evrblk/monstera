@@ -32,6 +32,7 @@ type MyStubClientApi interface {
 	ListShards(applicationName string) ([]string, error)
 }
 type MyCoreCoreApi interface {
+	AppliedIndex() (uint64, error)
 	Snapshot() monstera.ApplicationCoreSnapshot
 	Restore(readers ...io.ReadCloser) error
 	Close()

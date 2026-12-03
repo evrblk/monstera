@@ -658,7 +658,8 @@ func generateNonclusteredStub(f *File, stub *MonsteraStub, cores []*MonsteraCore
 					).Params(Index().Byte(), Error()).Block(
 						Id("adapter").Dot("mu").Dot("Lock").Call(),
 						Defer().Id("adapter").Dot("mu").Dot("Unlock").Call(),
-						List(Id("resp"), Err()).Op(":=").Id("coreAdapter").Dot("Update").Call(Id("rpcRequest"), Id("s").Dot("logger")),
+						// No Raft here: the standalone propose path has no log index.
+						List(Id("resp"), Err()).Op(":=").Id("coreAdapter").Dot("Update").Call(Lit(0), Id("rpcRequest"), Id("s").Dot("logger")),
 						If(Err().Op("!=").Nil()).Block(Return(Nil(), Err())),
 						Return(Id("resp").Dot("Data"), Nil()),
 					),

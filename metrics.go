@@ -30,6 +30,15 @@ var (
 		Help: "Number of committed log entries applied to the application core",
 	}, []string{"node", "application", "shard", "replica"})
 
+	// replayedUpdatesSkipped counts committed updates that Raft replayed into a
+	// replica after a restart and the framework skipped because the core had
+	// already applied them (index at or below ApplicationCore.AppliedIndex at
+	// start). Always 0 for cores that report no applied index.
+	replayedUpdatesSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "monstera_raft_replayed_updates_skipped_total",
+		Help: "Number of replayed log entries skipped because the core had already applied them",
+	}, []string{"node", "application", "shard", "replica"})
+
 	// replicaUpdateDuration measures a replica Update end to end: encoding the
 	// command and running it through Raft (replicate, commit, apply). Recorded
 	// on both success and failure.
@@ -123,6 +132,7 @@ func RegisterMetrics(registerer prometheus.Registerer) {
 	collectors := []prometheus.Collector{
 		fsmApplyDuration,
 		commitsTotal,
+		replayedUpdatesSkipped,
 		replicaUpdateDuration,
 		replicaReadDuration,
 		replicaUpdatesTotal,

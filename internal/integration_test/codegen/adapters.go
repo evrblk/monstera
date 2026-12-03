@@ -67,6 +67,10 @@ func NewMyCoreCoreAdapter(nodeId string, shardId string, replicaId string, shard
 	return a
 }
 
+func (a *MyCoreCoreAdapter) AppliedIndex() (uint64, error) {
+	return a.myCoreCore.AppliedIndex()
+}
+
 func (a *MyCoreCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {
 	return a.myCoreCore.Snapshot()
 }
@@ -79,7 +83,7 @@ func (a *MyCoreCoreAdapter) Close() {
 	a.myCoreCore.Close()
 }
 
-func (a *MyCoreCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (a *MyCoreCoreAdapter) Update(index uint64, rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	t1 := time.Now()
 
 	resp := &monstera.UpdateResponse{}
@@ -105,6 +109,7 @@ func (a *MyCoreCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monst
 			return nil, err
 		}
 		methodResp, err := a.myCoreCore.Update1(&Update1Request{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -129,6 +134,7 @@ func (a *MyCoreCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monst
 			return nil, err
 		}
 		methodResp, err := a.myCoreCore.Update2(&Update2Request{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)

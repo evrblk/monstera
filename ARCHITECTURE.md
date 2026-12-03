@@ -78,7 +78,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   `internal/shardworker`), `StandaloneWorkers`/`StandaloneShard` (wrapper for generated code), and
   `replicaWorkerBackend` (adapts a `replica` to `shardworker.Backend`). Everything else lives in
   `internal/shardworker`.
-- `core.go` — `ApplicationCore` interface: `Read/Update([]byte)`, `Snapshot`, `Restore`, `Close`.
+- `core.go` — `ApplicationCore` interface: `Read([]byte)`, `Update(index, []byte)`, `AppliedIndex`,
+  `Snapshot`, `Restore`, `Close`.
   `ApplicationCoreDescriptor{CoreFactoryFunc, CoreType}`; `CoreType` (InMemory | PersistedShared |
   PersistedExclusive, zero value rejected) derives restore-on-start and the split seeding mechanism.
 - `cluster/config.go` — `Config`: apps→shards→replicas + nodes. Shards have a `State`
@@ -309,6 +310,31 @@ instead of letting a misplaced worker fail tick after tick). No leadership hand-
   inside apply; use the request timestamp in `Request.Now` (Unix nanos), stamped client-side by the
   generated rpc stub and opaque to monstera — it rides into the Raft log with the entry, so every replica
   applies the same value. Watch map iteration order.
+- **Replay after restart is filtered by the core's durable applied index.** hraft keeps its applied index in
+  memory only, and persisted cores are not restored from the snapshot on start
+  (`NoSnapshotRestoreOnStart`), so hraft replays the committed log from its last snapshot into cores that already
+  hold most of it. `newReplica` reads `ApplicationCore.AppliedIndex()` before the Raft instance exists
+  (`appCoreAdapter.appliedFloor`); `appCoreAdapter.Apply` returns `replayedUpdate` for UPDATE entries at or below
+  it without calling the core (`monstera_raft_replayed_updates_skipped_total`). Monstera is storage-agnostic here:
+  the core must make index and effects durable atomically (honey's `AppliedStore` does it for Badger cores: the
+  index rides in the update's own transaction, one transaction per update). Only UPDATE is filtered — NOOP and
+  CUTOFF are idempotent framework commands (the CUTOFF freeze is its own durable marker). A frozen replica rejects
+  (`splitRejection`) only the UPDATEs *after* its cutoff: the marker is in force from the first apply after a
+  restart, while the replay up to the cutoff still has to reach a core that is behind it (an in-memory core rebuilt
+  from the snapshot, a persisted core back at an older state after a power loss), so entries at or before the cutoff
+  take the normal path and the floor filter. A non-zero index from a core restored from the snapshot on start fails
+  `newReplica`. Split seeding of a persisted-exclusive child passes the parent's log index to `core.Update` (a
+  seeded child continues the parent's index space), and `copyRange` skips every entry at or below the child core's
+  `AppliedIndex()` (read once per batch): the `SetCatchUpIndex` progress is written after a batch, so a crash or a
+  failed progress write leaves the core ahead of it. The durability rule is part of the `ApplicationCore`
+  `Snapshot`/`Restore` contract: Raft drops the entries a snapshot covers, and after a power loss a persisted core
+  may come back at an older state, which replay repairs only from the latest snapshot — so the core must have
+  fsynced everything up to the snapshot by the time `ApplicationCoreSnapshot.Write` returns (not in `Snapshot()`,
+  which must stay quick), and the restored state by the time `Restore` returns. `honey.Snapshot.Write` and
+  `honey.RestoreSnapshot` do it (`BadgerStore.Sync`); the reference cores in `testcore` do too. Covered by
+  `nodelifecycle/replay_test.go` (non-idempotent `testcore.CounterCore`, full-cluster restart, with and without a
+  snapshot; `testcore.PowerLossCounterCore` over a disk that drops unsynced writes — and a negative control with
+  the sync left out), `replica_replay_test.go` (floor, frozen replicas) and `splitter_resume_test.go`.
 - Raft log store **must be durable**: `WithSyncWrites(true)`. `node.go` sets it for the raft store;
   `store.DefaultOptions` defaults to `false` (footgun for any new raft-store caller).
 - Config `Version` is the cluster-wide monotonic clock: providers adopt highest, transitions must
@@ -361,7 +387,8 @@ instead of letting a misplaced worker fail tick after tick). No leadership hand-
   emitted at the `appCoreAdapter` boundary) and `internal/raft/metrics.go` (Raft layer). **All carry a
   `node` label** (node id) plus `{application, shard, replica}` (+ `result`/`reason`/`op` where
   relevant); snapshot metrics funnel through `raft.RecordSnapshot` (ops: persist/restore/install).
-  Node-level gauges: `monstera_node_ready` (1 iff READY) and `monstera_config_version_number` (applied
+  `monstera_raft_replayed_updates_skipped_total` counts restart-replay entries skipped because the core had
+  already applied them. Node-level gauges: `monstera_node_ready` (1 iff READY) and `monstera_config_version_number` (applied
   config version — compare across nodes for rollout progress), labeled `{node}` only.
 - Worker metrics (`internal/shardworker/metrics.go`, labels `{node, application, shard, replica, worker}`):
   `monstera_worker_{running,exits_total{reason},ticks_total{result},last_success_timestamp_seconds,
@@ -392,7 +419,8 @@ instead of letting a misplaced worker fail tick after tick). No leadership hand-
 ## Open issues / not-yet-implemented
 
 - Events / Pub-Sub bus (`core.Event`, `UpdateResponse.Events`) is API-only, unimplemented.
-- Updates are at-least-once (forward/retry can double-apply) — rely on core idempotency.
+- Updates are at-least-once (forward/retry can double-apply) — rely on core idempotency. (A restart's log
+  replay is a different matter and is NOT left to idempotency: see the applied-index invariant above.)
 - Shard split is implemented end to end: shard states +
   validation/transitions + key routing; `internal/raft/seed.go` (`Seeder`, pre-baked start,
   `CutoffMarker`); dormant replicas + per-parent `splitter` (mechanism from `CoreType`; drains,

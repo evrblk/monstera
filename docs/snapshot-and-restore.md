@@ -26,7 +26,9 @@ between cores of one application (see below), not just a private round-trip of a
 
 * On node start, for in-memory cores (`CoreTypeInMemory`): the core is rebuilt from the latest
   snapshot, and Raft replays the log tail after it. Persisted cores skip this — their on-disk state is already
-  current, and only the snapshot *metadata* (its log index) is read.
+  current, and only the snapshot *metadata* (its log index) is read. Raft still replays the log tail after that
+  snapshot into them; the framework skips the entries at or below the core's `AppliedIndex()`, which the core
+  records atomically with each update (see [Replay after a restart](/docs/core-implementation.md#replay-after-a-restart)).
 * When a replica falls too far behind and the leader installs a snapshot on it over the network.
 * During a shard split, on a freshly created child core, with the **parent's** snapshot as input.
 
@@ -110,6 +112,11 @@ For **persisted** cores (`CoreTypePersistedShared` / `CoreTypePersistedExclusive
 durability story, and snapshots exist for the other consumers: follower catch-up, log compaction, and splits. 
 `Restore` still runs at full fidelity when a snapshot is installed over the network — a persisted core cannot 
 treat it as dead code.
+
+Because Raft discards the log entries a snapshot covers, and a power loss can send a persisted core back to an older
+state that only the log after the snapshot can repair, the core's state must be durable on disk (not merely
+committed to its store's write buffer) by the time the snapshot's `Write` returns, and the restored state by the time
+`Restore` returns. Do the sync in `Write`, not in `Snapshot()`, which must stay quick.
 
 ## Practical notes
 

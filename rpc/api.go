@@ -60,9 +60,15 @@ type ReadResponse[T response] struct {
 // timestamp in Unix nanoseconds, carried on the wire by Request.now; the
 // application core should read it instead of calling time.Now() at apply time so
 // the update applies deterministically on every replica.
+//
+// Index is the Raft log index of the entry that carries the update. A core with
+// durable state records it atomically with the update's effects, so that a
+// restart does not apply an already-applied update again (see
+// ApplicationCore.AppliedIndex). It is 0 when the core is driven without Raft.
 type UpdateRequest[T request] struct {
 	Payload T
 	Now     int64
+	Index   uint64
 }
 
 // ReadRequest wraps the payload of a sharded read-only RPC. Now is the request
@@ -74,10 +80,11 @@ type ReadRequest[T request] struct {
 }
 
 // UpdateUnshardedRequest wraps the payload of an unsharded mutating RPC. See
-// UpdateRequest for the meaning of Now.
+// UpdateRequest for the meaning of Now and Index.
 type UpdateUnshardedRequest[T unshardedRequest] struct {
 	Payload T
 	Now     int64
+	Index   uint64
 }
 
 // ReadUnshardedRequest wraps the payload of an unsharded read-only RPC. See

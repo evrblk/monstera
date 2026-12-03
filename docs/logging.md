@@ -1,10 +1,10 @@
 # Logging
 
-`ApplicationCore.Read` and `Update` both take a `*slog.Logger`:
+`ApplicationCore.Read` and `Update` both take a `*slog.Logger` (`Update` also takes the Raft log `index` of the entry):
 
 ```go
 Read(req []byte, log *slog.Logger) (*ReadResponse, error)
-Update(req []byte, log *slog.Logger) (*UpdateResponse, error)
+Update(index uint64, req []byte, log *slog.Logger) (*UpdateResponse, error)
 ```
 
 It looks like an ordinary logger, but the raft-replicated context `Update` runs in — and, to a lesser degree, the

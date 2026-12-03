@@ -42,6 +42,7 @@ func (c *testCore) appliedFrom(field string) int {
 	return c.applied[field]
 }
 
+func (c *testCore) AppliedIndex() (uint64, error)              { return 0, nil }
 func (c *testCore) Snapshot() monstera.ApplicationCoreSnapshot { return nil }
 func (c *testCore) Restore(...io.ReadCloser) error             { return nil }
 func (c *testCore) Close()                                     {}
@@ -127,7 +128,7 @@ func (h *fakeHost) Propose(ctx context.Context, rpcRequest []byte, key cluster.S
 	h.proposals++
 	h.hasKeys = append(h.hasKeys, hasKey)
 	h.mu.Unlock()
-	resp, err := h.adapter.Update(rpcRequest, slog.Default())
+	resp, err := h.adapter.Update(0, rpcRequest, slog.Default())
 	if err != nil {
 		return nil, err
 	}

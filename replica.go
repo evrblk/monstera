@@ -352,6 +352,10 @@ func (r *replica) GetReplicaId() string {
 	return r.replicaId
 }
 
+func (r *replica) GetShardId() string {
+	return r.shardId
+}
+
 // newReplica creates a replica hosted on the node identified by nodeId. The
 // node id doubles as this replica's Raft transport address and labels its
 // metrics.
@@ -380,8 +384,24 @@ func newReplica(baseDir string, applicationName string, shardId string, replicaI
 		panic(fmt.Errorf("reading cutoff marker for replica %s: %w", replicaId, err))
 	}
 
+	// The core's durable applied index must be known before the Raft instance
+	// starts: Raft may begin replaying the committed log into Apply as soon as
+	// it hears from a leader, and every replayed update the core already
+	// applied must be skipped, not applied twice.
+	appliedIndex, err := core.AppliedIndex()
+	if err != nil {
+		return nil, fmt.Errorf("reading applied index of the core of replica %s: %w", replicaId, err)
+	}
+	if restoreSnapshotOnStart && appliedIndex != 0 {
+		// The snapshot replaces the core's state, so whatever index the core
+		// recorded no longer describes it; skipping replayed entries based on
+		// it would lose updates.
+		return nil, fmt.Errorf("core of replica %s reported applied index %d, but its state is restored from the latest Raft snapshot on start: AppliedIndex must be 0", replicaId, appliedIndex)
+	}
+
 	adapter := &appCoreAdapter{
 		core:            core,
+		appliedFloor:    appliedIndex,
 		commandCodec:    commandCodec,
 		cutoffMarker:    cutoffMarker,
 		nodeId:          nodeId,
@@ -439,6 +459,13 @@ type appCoreAdapter struct {
 	core         ApplicationCore
 	commandCodec replication.CommandCodec
 
+	// appliedFloor is the core's durable applied index at the time the replica
+	// started (ApplicationCore.AppliedIndex). Raft replays the committed log
+	// from its last snapshot after a restart, which includes updates the core
+	// already applied; Apply skips every update at or below the floor. It is set
+	// before the Raft instance exists and never changes afterwards.
+	appliedFloor uint64
+
 	// closed is set when Close begins; readLocal fails fast with ErrWorkerHalted
 	// from then on, without waiting for the core lock. closeWait bounds how long
 	// Close waits for reads that are still running.
@@ -489,6 +516,12 @@ type cutoffResult struct {
 // shard froze: the core is not touched and the caller must re-route to the
 // children.
 type splitRejection struct{}
+
+// replayedUpdate is the FSM apply result of an update that the core had already
+// applied before the replica restarted (index <= appCoreAdapter.appliedFloor).
+// The core was not called. Nobody waits on a replayed entry, so no caller ever
+// receives it as a response.
+type replayedUpdate struct{}
 
 // appliedUpdateResult is the FSM apply result of a COMMAND_TYPE_UPDATE
 // command: the ApplicationCore's response paired with the Raft log index it
@@ -551,11 +584,18 @@ func (a *appCoreAdapter) Apply(index uint64, request []byte) any {
 		panic(err)
 	}
 
-	// A frozen shard applies nothing to the core anymore: updates committed
-	// after the cutoff are rejected deterministically on every replica (the
+	// A frozen shard applies nothing to the core past the cutoff: updates
+	// committed after it are rejected deterministically on every replica (the
 	// node re-routes them to the children), and a repeated CUTOFF returns the
 	// original cutoff index (idempotent).
-	if frozenAt := a.frozen.Load(); frozenAt > 0 {
+	//
+	// Entries at or before the cutoff are not affected by the freeze. The marker
+	// is in force from the first apply after a restart, and Raft then replays
+	// the log from its last snapshot — entries the core must still take (an
+	// in-memory core rebuilt from the snapshot, a persisted core that came back
+	// at an older state after a power loss) lie at or before the cutoff and go
+	// through the normal path below, including the applied-index filter.
+	if frozenAt := a.frozen.Load(); frozenAt > 0 && index > frozenAt {
 		switch cmd.Type {
 		case replicationpb.CommandType_COMMAND_TYPE_CUTOFF:
 			return &cutoffResult{index: frozenAt}
@@ -568,8 +608,15 @@ func (a *appCoreAdapter) Apply(index uint64, request []byte) any {
 
 	switch cmd.Type {
 	case replicationpb.CommandType_COMMAND_TYPE_UPDATE:
+		if index <= a.appliedFloor {
+			// Replay after a restart of an update whose effects the core
+			// already holds durably. Applying it again would double-apply it
+			// (or apply it on top of newer state).
+			replayedUpdatesSkipped.WithLabelValues(a.nodeId, a.applicationName, a.shardId, a.replicaId).Inc()
+			return &replayedUpdate{}
+		}
 		logger, h := newCoreLogger()
-		resp, err := a.callCoreUpdate(cmd.Payload, logger)
+		resp, err := a.callCoreUpdate(index, cmd.Payload, logger)
 		a.flushCoreLog(index, h.lines, err)
 		if err != nil {
 			panic(err) // unchanged: internal errors still crash the node, on purpose
@@ -607,14 +654,14 @@ func (a *appCoreAdapter) Apply(index uint64, request []byte) any {
 // failure through the same logger the core was already writing to. That
 // guarantees flushCoreLog always sees a record of the failure, whether or
 // not the core itself logged anything before hitting it.
-func (a *appCoreAdapter) callCoreUpdate(payload []byte, logger *slog.Logger) (resp *UpdateResponse, err error) {
+func (a *appCoreAdapter) callCoreUpdate(index uint64, payload []byte, logger *slog.Logger) (resp *UpdateResponse, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			logger.Error("panic in core.Update", "panic", p, "stack", string(debug.Stack()))
 			err = fmt.Errorf("core.Update panicked: %v", p)
 		}
 	}()
-	resp, err = a.core.Update(payload, logger)
+	resp, err = a.core.Update(index, payload, logger)
 	if err != nil {
 		logger.Error("core.Update returned an error", "error", err)
 	}

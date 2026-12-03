@@ -148,7 +148,11 @@ func (c *InMemoryPlaygroundCore) Read(request []byte, log *slog.Logger) (*monste
 	}, nil
 }
 
-func (c *InMemoryPlaygroundCore) Update(request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+// AppliedIndex is always 0: the state lives only in RAM and is rebuilt from the
+// latest snapshot and the log tail on start.
+func (c *InMemoryPlaygroundCore) AppliedIndex() (uint64, error) { return 0, nil }
+
+func (c *InMemoryPlaygroundCore) Update(index uint64, request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -204,6 +208,7 @@ var (
 // Close does not close it.
 type SharedPlaygroundCore struct {
 	store      *store.BadgerStore
+	appliedKey []byte
 	lowerBound []byte
 	upperBound []byte
 }
@@ -211,22 +216,27 @@ type SharedPlaygroundCore struct {
 var _ monstera.ApplicationCore = &SharedPlaygroundCore{}
 
 // NewSharedPlaygroundCore creates a shared-store core bound to
-// [lowerBound, upperBound] (nil bounds mean the full keyspace).
-func NewSharedPlaygroundCore(s *store.BadgerStore, lowerBound, upperBound []byte) *SharedPlaygroundCore {
+// [lowerBound, upperBound] (nil bounds mean the full keyspace). shardId names
+// the core's applied-index record, which lives in the same store as the rows.
+func NewSharedPlaygroundCore(s *store.BadgerStore, shardId string, lowerBound, upperBound []byte) *SharedPlaygroundCore {
 	if lowerBound == nil {
 		lowerBound = keyspaceLower
 	}
 	if upperBound == nil {
 		upperBound = keyspaceUpper
 	}
-	return &SharedPlaygroundCore{store: s, lowerBound: lowerBound, upperBound: upperBound}
+	return &SharedPlaygroundCore{store: s, appliedKey: appliedIndexKey(shardId), lowerBound: lowerBound, upperBound: upperBound}
 }
+
+// sharedRowKeyLen is the length of a row key: 4-byte shard key + 8-byte logical
+// key. Any other key in the store's row range is not a row.
+const sharedRowKeyLen = 4 + 8
 
 // sharedRowKey is the range-keyed physical location of a logical key: shard
 // key first, so a core's rows are exactly the store range of its bounds and
 // carry no shard identity.
 func sharedRowKey(key uint64) []byte {
-	row := make([]byte, 4+8)
+	row := make([]byte, sharedRowKeyLen)
 	copy(row[:4], ShardKeyOf(key))
 	binary.BigEndian.PutUint64(row[4:], key)
 	return row
@@ -248,11 +258,14 @@ func (c *SharedPlaygroundCore) Read(request []byte, log *slog.Logger) (*monstera
 	return &monstera.ReadResponse{Data: v}, nil
 }
 
-func (c *SharedPlaygroundCore) Update(request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (c *SharedPlaygroundCore) AppliedIndex() (uint64, error) {
+	return readAppliedIndex(c.store, c.appliedKey)
+}
+
+func (c *SharedPlaygroundCore) Update(index uint64, request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	key, value := parsePlaygroundUpdate(request)
-	err := c.store.BatchUpdate(func(b *store.Batch) error {
-		return b.Set(sharedRowKey(key), []byte(value))
-	})
+	// The row and the applied index commit together.
+	err := writeWithAppliedIndex(c.store, c.appliedKey, index, sharedRowKey(key), []byte(value))
 	if err != nil {
 		return nil, err
 	}
@@ -262,12 +275,15 @@ func (c *SharedPlaygroundCore) Update(request []byte, log *slog.Logger) (*monste
 func (c *SharedPlaygroundCore) Snapshot() monstera.ApplicationCoreSnapshot {
 	// The transaction pins a consistent view; Write scans it later while
 	// updates continue.
-	return &txnPlaygroundSnapshot{txn: c.store.View(), scan: c.scanState}
+	return &txnPlaygroundSnapshot{txn: c.store.View(), scan: c.scanState, sync: c.store.Sync}
 }
 
 func (c *SharedPlaygroundCore) scanState(txn *store.Txn) (map[uint64]string, error) {
 	state := make(map[uint64]string)
 	err := txn.EachRange(c.lowerBound, c.upperBound, false, func(k, v []byte) (bool, error) {
+		if len(k) != sharedRowKeyLen {
+			return true, nil // an applied-index record, not a row
+		}
 		state[binary.BigEndian.Uint64(k[4:])] = string(v)
 		return true, nil
 	})
@@ -288,6 +304,9 @@ func (c *SharedPlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 	var stale [][]byte
 	txn := c.store.View()
 	err = txn.EachRange(c.lowerBound, c.upperBound, false, func(k, _ []byte) (bool, error) {
+		if len(k) != sharedRowKeyLen {
+			return true, nil // an applied-index record, not a row
+		}
 		stale = append(stale, slices.Clone(k))
 		return true, nil
 	})
@@ -296,7 +315,7 @@ func (c *SharedPlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 		return err
 	}
 
-	return c.store.BatchUpdate(func(b *store.Batch) error {
+	err = c.store.BatchUpdate(func(b *store.Batch) error {
 		for _, k := range stale {
 			if err := b.Delete(k); err != nil {
 				return err
@@ -309,6 +328,12 @@ func (c *SharedPlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// The restored state must be on disk by the time Restore returns (see
+	// monstera.ApplicationCore.Restore).
+	return c.store.Sync()
 }
 
 // ExclusivePlaygroundCore is the CoreTypePersistedExclusive playground
@@ -321,6 +346,7 @@ func (c *SharedPlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 // Close does not close it.
 type ExclusivePlaygroundCore struct {
 	store      *store.BadgerStore
+	appliedKey []byte
 	prefix     []byte
 	lowerBound []byte
 	upperBound []byte
@@ -336,6 +362,7 @@ func NewExclusivePlaygroundCore(s *store.BadgerStore, shardId string, lowerBound
 		store: s,
 		// The trailing separator keeps one shard id from prefixing another's.
 		prefix:     []byte("x/" + shardId + "/"),
+		appliedKey: appliedIndexKey(shardId),
 		lowerBound: lowerBound,
 		upperBound: upperBound,
 	}
@@ -364,11 +391,14 @@ func (c *ExclusivePlaygroundCore) Read(request []byte, log *slog.Logger) (*monst
 	return &monstera.ReadResponse{Data: v}, nil
 }
 
-func (c *ExclusivePlaygroundCore) Update(request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (c *ExclusivePlaygroundCore) AppliedIndex() (uint64, error) {
+	return readAppliedIndex(c.store, c.appliedKey)
+}
+
+func (c *ExclusivePlaygroundCore) Update(index uint64, request []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	key, value := parsePlaygroundUpdate(request)
-	err := c.store.BatchUpdate(func(b *store.Batch) error {
-		return b.Set(c.rowKey(key), []byte(value))
-	})
+	// The row and the applied index commit together.
+	err := writeWithAppliedIndex(c.store, c.appliedKey, index, c.rowKey(key), []byte(value))
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +406,7 @@ func (c *ExclusivePlaygroundCore) Update(request []byte, log *slog.Logger) (*mon
 }
 
 func (c *ExclusivePlaygroundCore) Snapshot() monstera.ApplicationCoreSnapshot {
-	return &txnPlaygroundSnapshot{txn: c.store.View(), scan: c.scanState}
+	return &txnPlaygroundSnapshot{txn: c.store.View(), scan: c.scanState, sync: c.store.Sync}
 }
 
 func (c *ExclusivePlaygroundCore) scanState(txn *store.Txn) (map[uint64]string, error) {
@@ -405,7 +435,7 @@ func (c *ExclusivePlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 	if err := c.store.DeletePrefix(c.prefix); err != nil {
 		return err
 	}
-	return c.store.BatchUpdate(func(b *store.Batch) error {
+	err = c.store.BatchUpdate(func(b *store.Batch) error {
 		for k, v := range state {
 			if err := b.Set(c.rowKey(k), []byte(v)); err != nil {
 				return err
@@ -413,17 +443,29 @@ func (c *ExclusivePlaygroundCore) Restore(snapshots ...io.ReadCloser) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// The restored state must be on disk by the time Restore returns (see
+	// monstera.ApplicationCore.Restore).
+	return c.store.Sync()
 }
 
 // txnPlaygroundSnapshot is a snapshot over a pinned Badger view: scan
 // materializes the state map at Write time from the transaction taken at
-// Snapshot time, so the stream is consistent while updates continue.
+// Snapshot time, so the stream is consistent while updates continue. Write
+// first makes the store durable, so Raft may discard the log the snapshot
+// covers (see monstera.ApplicationCore.Snapshot).
 type txnPlaygroundSnapshot struct {
 	txn  *store.Txn
 	scan func(*store.Txn) (map[uint64]string, error)
+	sync func() error
 }
 
 func (s *txnPlaygroundSnapshot) Write(w io.Writer) error {
+	if err := s.sync(); err != nil {
+		return err
+	}
 	state, err := s.scan(s.txn)
 	if err != nil {
 		return err

@@ -28,13 +28,33 @@ type ApplicationCore interface {
 	// by the Raft thread. Update must return internal errors, but all application
 	// errors should be returned as part of the UpdateResponse.
 	//
+	// index is the Raft log index of the entry that carries this update. It is
+	// strictly increasing across calls. A core whose state is durable (see
+	// AppliedIndex) must record it atomically with the effects of the update.
+	//
 	// log is a *slog.Logger backed by a buffer, not an immediate writer: lines
 	// logged through it survive regardless of how Update returns (success,
 	// error, or a recovered panic — see appCoreAdapter.callCoreUpdate) and are
 	// filtered/routed to a separate core-log stream only afterward, by the
 	// framework. It may run from every replica of the shard, live or during
 	// raft replay — that's expected, not a bug; see docs/core-implementation.md.
-	Update(req []byte, log *slog.Logger) (*UpdateResponse, error)
+	Update(index uint64, req []byte, log *slog.Logger) (*UpdateResponse, error)
+
+	// AppliedIndex returns the Raft log index of the last update whose effects
+	// the core has durably recorded, or 0 if there is none. It is called once,
+	// when the replica starts and before any Update.
+	//
+	// After a restart Raft replays the committed log from its last snapshot,
+	// which can include updates the core already applied. The framework skips
+	// every replayed entry whose index is at or below the returned value, so a
+	// core that keeps state across restarts (a persisted core type) must make
+	// this value exact: the index of an update and the effects of that update
+	// must become durable together, atomically — never one without the other.
+	// An update that changes nothing needs no record.
+	//
+	// A core that keeps nothing across restarts (CoreTypeInMemory) returns 0:
+	// it is rebuilt from the latest snapshot and the full log tail.
+	AppliedIndex() (uint64, error)
 
 	// Snapshot returns an ApplicationCoreSnapshot used to support Raft log
 	// compaction, state restoration, and follower catch-up.
@@ -43,6 +63,16 @@ type ApplicationCore interface {
 	// ApplicationCoreSnapshot.Write. Update and Snapshot are always called
 	// from the same thread, but Update will be called concurrently with
 	// ApplicationCoreSnapshot.Write.
+	//
+	// A core whose state is durable (see AppliedIndex) must have made every
+	// update it applied up to the snapshot durable — fsynced, not merely
+	// written — by the time ApplicationCoreSnapshot.Write returns. Once the
+	// snapshot is written Raft discards the log entries it covers, and after a
+	// power loss the core may come back at an older state than it had: the
+	// framework repairs that by replaying the log from the snapshot, but only
+	// from the snapshot. A core that comes back older than its latest snapshot
+	// has lost the updates in between, and nothing can bring them back. Syncing
+	// in Write (not in Snapshot) keeps Snapshot quick.
 	Snapshot() ApplicationCoreSnapshot
 
 	// Restore replaces the application core state with the data from the
@@ -54,6 +84,12 @@ type ApplicationCore interface {
 	// ranges do not overlap, so no logical row appears in more than one
 	// stream and stream order is irrelevant. It is not called concurrently
 	// with any other command.
+	//
+	// A core whose state is durable (see AppliedIndex) must have fsynced the
+	// restored state by the time Restore returns. The caller treats the restore
+	// as complete from then on — Raft will not replay what the snapshot covers,
+	// and split seeding records its progress right after — so a power loss that
+	// brought the core back without the restored state would lose it for good.
 	Restore(readers ...io.ReadCloser) error
 
 	// Close cleans up resources used by the application core. Do not clean up
@@ -123,7 +159,8 @@ const (
 
 	// CoreTypePersistedShared: core state is durable, keyed by shard-key
 	// range only, in a store shared across cores — cores with overlapping
-	// bounds alias the same physical rows. No restore on start. Split
+	// bounds alias the same physical rows. No restore on start; the log tail
+	// that Raft replays is filtered by ApplicationCore.AppliedIndex. Split
 	// seeding is nothing at all: the children's rows are the parent's live
 	// rows, and the split is just the cutoff.
 	CoreTypePersistedShared
@@ -131,8 +168,9 @@ const (
 	// CoreTypePersistedExclusive: core state is durable and every row lives
 	// under a shard-unique prefix — no row is readable or writable by more
 	// than one core (the physical store may still be shared per node). No
-	// restore on start. Split seeding restores the parent snapshot into the
-	// child core plus a live routed Update tail until the cutoff.
+	// restore on start; the log tail that Raft replays is filtered by
+	// ApplicationCore.AppliedIndex. Split seeding restores the parent snapshot
+	// into the child core plus a live routed Update tail until the cutoff.
 	CoreTypePersistedExclusive
 )
 

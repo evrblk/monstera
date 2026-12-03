@@ -140,6 +140,16 @@ func generateAdapter(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 	)
 	f.Line()
 
+	// AppliedIndex func
+	f.Func().Params(
+		Id("a").Op("*").Id(adapterName),
+	).Id("AppliedIndex").Params().Params(
+		Uint64(), Error(),
+	).Block(
+		Return(Id("a").Dot(coreVarName).Dot("AppliedIndex").Call()),
+	)
+	f.Line()
+
 	// Snapshot func
 	f.Func().Params(
 		Id("a").Op("*").Id(adapterName),
@@ -174,6 +184,7 @@ func generateAdapter(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 	f.Func().Params(
 		Id("a").Op("*").Id(adapterName),
 	).Id("Update").Params(
+		Id("index").Uint64(),
 		Id("rpcReqBytes").Index().Byte(),
 		Id("log").Op("*").Qual("log/slog", "Logger"),
 	).Params(
@@ -252,6 +263,7 @@ func generateAdapter(f *File, core *MonsteraCore, cfg *MonsteraYaml) {
 							Op("&").Id(update.Name+"Request").Values(Dict{
 								Id("Payload"): Op("&").Id("methodReq"),
 								Id("Now"):     Id("rpcReq").Dot("Now"),
+								Id("Index"):   Id("index"),
 							}),
 							Id("log"),
 						)

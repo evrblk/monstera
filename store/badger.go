@@ -179,6 +179,18 @@ func (s *BadgerStore) BatchUpdate(fn func(batch *Batch) error) error {
 	return wb.Flush()
 }
 
+// Sync flushes everything committed so far to disk (an fsync of Badger's write
+// ahead log and value log). It is a no-op for in-memory stores.
+//
+// A store opened without SyncWrites acknowledges a commit before it is durable:
+// after an OS crash or power loss it comes back at some earlier, consistent
+// point. Call Sync where a stronger guarantee is needed, for example before a
+// Raft snapshot is taken, because Raft discards the log entries a snapshot
+// covers and so cannot replay them into a core that lost them.
+func (s *BadgerStore) Sync() error {
+	return s.db.Sync()
+}
+
 // Flatten compacts the LSM tree using up to 4 concurrent workers.
 func (s *BadgerStore) Flatten() error {
 	return s.db.Flatten(4)

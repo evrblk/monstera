@@ -27,7 +27,7 @@ func SharedPlaygroundDescriptors(s *store.BadgerStore) monstera.ApplicationCoreD
 		"Core": {
 			CoreType: monstera.CoreTypePersistedShared,
 			CoreFactoryFunc: func(shard *cluster.Shard, replica *cluster.Replica) monstera.ApplicationCore {
-				return NewSharedPlaygroundCore(s, shard.LowerKey().Bytes(), shard.UpperKey().Bytes())
+				return NewSharedPlaygroundCore(s, shard.Id, shard.LowerKey().Bytes(), shard.UpperKey().Bytes())
 			},
 		},
 	}

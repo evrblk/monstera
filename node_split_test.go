@@ -21,9 +21,10 @@ type nopSplitCore struct{}
 func (nopSplitCore) Read(req []byte, log *slog.Logger) (*ReadResponse, error) {
 	return &ReadResponse{}, nil
 }
-func (nopSplitCore) Update(req []byte, log *slog.Logger) (*UpdateResponse, error) {
+func (nopSplitCore) Update(index uint64, req []byte, log *slog.Logger) (*UpdateResponse, error) {
 	return &UpdateResponse{}, nil
 }
+func (nopSplitCore) AppliedIndex() (uint64, error)     { return 0, nil }
 func (nopSplitCore) Snapshot() ApplicationCoreSnapshot { return nopSplitSnapshot{} }
 func (nopSplitCore) Restore(readers ...io.ReadCloser) error {
 	for _, r := range readers {

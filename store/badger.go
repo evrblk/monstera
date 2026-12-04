@@ -335,6 +335,12 @@ func (t *Txn) EachPrefixKeys(prefix []byte, fn func(key []byte) (bool, error)) e
 func (t *Txn) EachRange(lowerBound []byte, upperBound []byte, reverse bool, fn func(key []byte, value []byte) (bool, error)) error {
 	iterOpt := badgerIteratorOptions()
 	iterOpt.Reverse = reverse
+	if !reverse {
+		// Every key of the range starts with what the two bounds have in common, so the iterator may be told: without a prefix Badger's
+		// prefetch reads 100 keys from the seek point whatever the loop below does, past the end of a small range into the keys of the
+		// next table, and over every tombstone there.
+		iterOpt.Prefix = commonPrefix(lowerBound, upperBound)
+	}
 	iter := t.btxn.NewIterator(iterOpt)
 	defer iter.Close()
 
@@ -417,4 +423,14 @@ func badgerIteratorOptions() badger.IteratorOptions {
 	iterOpt.AllVersions = false
 
 	return iterOpt
+}
+
+// commonPrefix is the longest prefix that a and b both start with.
+func commonPrefix(a, b []byte) []byte {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return a[:i]
 }

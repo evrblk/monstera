@@ -737,3 +737,113 @@ func TestBadgerStore_Sync(t *testing.T) {
 		require.Equal(t, []byte("v"), v)
 	})
 }
+
+// EachRange gives the keys from lowerBound to upperBound, where a key that begins with upperBound is within it, and the iterator is
+// given the longest prefix the two bounds have in common. That must not take away a key of the range, whatever the bounds are to each
+// other: with nothing in common, one a prefix of the other, a key that is the upper bound, and keys around the range that are not in it.
+func TestBadgerStore_EachRange_ResultDoesNotDependOnThePrefixOfTheBounds(t *testing.T) {
+	store, err := NewBadgerInMemoryStore()
+	require.NoError(t, err)
+	defer store.Close()
+
+	keys := []string{
+		"", "a", "a\x00", "aa", "ab", "ab\x00", "abc", "abc\x00", "abcd", "abd", "abz", "ac", "b", "b\x00", "ba", "bb", "c", "\xff", "\xff\xff",
+	}
+	txn := store.Update()
+	for _, k := range keys {
+		if k == "" {
+			continue // an empty key is not a key
+		}
+		require.NoError(t, txn.Set([]byte(k), []byte("v:"+k)))
+	}
+	require.NoError(t, txn.Commit())
+
+	// the bounds: nil, and every key, and some that are not
+	bounds := [][]byte{nil}
+	for _, k := range keys {
+		bounds = append(bounds, []byte(k))
+	}
+	bounds = append(bounds, []byte("abb"), []byte("abce"), []byte("0"))
+
+	view := store.View()
+	defer view.Discard()
+	for _, lower := range bounds {
+		for _, upper := range bounds {
+			var want []string
+			for _, k := range keys {
+				if k == "" || k < string(lower) {
+					continue
+				}
+				if !(len(upper) == 0 || k <= string(upper) || len(k) >= len(upper) && k[:len(upper)] == string(upper)) {
+					continue
+				}
+				want = append(want, k)
+			}
+			var got []string
+			require.NoError(t, view.EachRange(lower, upper, false, func(key []byte, value []byte) (bool, error) {
+				require.Equal(t, "v:"+string(key), string(value))
+				got = append(got, string(key))
+				return true, nil
+			}))
+			require.Equal(t, want, got, "EachRange(%q, %q)", lower, upper)
+		}
+	}
+}
+
+// BenchmarkBadgerStore_EachRange_NextToTombstones looks for the first row of a table that has one, with a table next to it that had
+// rows written and deleted, which is what a poll of a queue that is nearly empty does. The iterator of EachRange has a Prefix, so
+// Badger's prefetch (100 keys from the seek point) stops at the end of the table; without one it goes on into the next table, and over
+// every tombstone in it: 0.6 ms with 20,000 deleted rows there and 4.8 ms with 100,000, against 1 µs.
+func BenchmarkBadgerStore_EachRange_NextToTombstones(b *testing.B) {
+	for _, deleted := range []int{0, 20_000, 100_000} {
+		b.Run(fmt.Sprintf("deleted_%d", deleted), func(b *testing.B) {
+			store, err := NewBadgerInMemoryStore()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer store.Close()
+
+			key := func(table byte, n int) []byte {
+				return []byte{table, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+			}
+			txn := store.Update()
+			if err := txn.Set(key('a', 1), []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+			if err := txn.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			for from := 0; from < deleted; from += 5_000 {
+				txn := store.Update()
+				for n := from; n < from+5_000; n++ {
+					if err := txn.Set(key('c', n), []byte("v")); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := txn.Commit(); err != nil {
+					b.Fatal(err)
+				}
+				txn = store.Update()
+				for n := from; n < from+5_000; n++ {
+					if err := txn.Delete(key('c', n)); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := txn.Commit(); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			view := store.View()
+			defer view.Discard()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				found := 0
+				err := view.EachRange(key('a', 0), []byte{'a'}, false, func([]byte, []byte) (bool, error) { found++; return false, nil })
+				if err != nil || found != 1 {
+					b.Fatalf("found %d, err %v", found, err)
+				}
+			}
+		})
+	}
+}

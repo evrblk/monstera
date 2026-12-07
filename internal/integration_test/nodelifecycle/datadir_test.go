@@ -9,8 +9,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/evrblk/monstera"
 	"github.com/evrblk/monstera/cluster"
+	"github.com/evrblk/monstera/internal/integration_test/testcore"
 	"github.com/evrblk/monstera/internal/integration_test/testutils"
+	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport/local"
 )
 
@@ -56,6 +59,104 @@ func TestDataDirLayout(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, replicaId, entries[0].Name())
+}
+
+// TestDataDirLayoutPerReplicaRaftStores checks that with a Raft store per
+// replica, raft/ holds one Badger directory named after each replica rather than
+// a single shared Badger store.
+func TestDataDirLayoutPerReplicaRaftStores(t *testing.T) {
+	config := testutils.SingleShardLocalConfig(t, 3, 3)
+	baseDir := t.TempDir()
+	trans := local.NewLocalTransport()
+	t.Cleanup(func() { _ = trans.Close() })
+
+	nodeConfig := monstera.DefaultMonsteraNodeConfig
+	nodeConfig.UsePerReplicaRaftStores = true
+	node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
+	t.Cleanup(node.Stop)
+
+	replicaId := replicaOnNode(t, config, "node_1")
+
+	requireDir(t, filepath.Join(baseDir, "raft", replicaId))
+	requireFile(t, filepath.Join(baseDir, "raft", replicaId, "MANIFEST"))
+	require.NoFileExists(t, filepath.Join(baseDir, "raft", "MANIFEST"))
+
+	entries, err := os.ReadDir(filepath.Join(baseDir, "raft"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, replicaId, entries[0].Name())
+}
+
+// TestRaftStoreLayoutMismatchRefusesToStart checks that a node does not come up
+// over Raft stores laid out the other way: its replicas would start with empty
+// logs.
+func TestRaftStoreLayoutMismatchRefusesToStart(t *testing.T) {
+	config := testutils.SingleShardLocalConfig(t, 3, 3)
+
+	for _, tc := range []struct {
+		name                string
+		firstPerReplica     bool
+		wantErrorContaining string
+	}{
+		{name: "shared then per replica", firstPerReplica: false, wantErrorContaining: "shared raft store"},
+		{name: "per replica then shared", firstPerReplica: true, wantErrorContaining: "per-replica raft stores"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			trans := local.NewLocalTransport()
+			t.Cleanup(func() { _ = trans.Close() })
+
+			nodeConfig := monstera.DefaultMonsteraNodeConfig
+			nodeConfig.UsePerReplicaRaftStores = tc.firstPerReplica
+			node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
+			node.Stop()
+
+			nodeConfig.UsePerReplicaRaftStores = !tc.firstPerReplica
+			_, err := monstera.NewNode(baseDir, testcore.NopDescriptors(), nodeConfig, trans)
+			require.ErrorContains(t, err, tc.wantErrorContaining)
+		})
+	}
+}
+
+// TestPerReplicaRaftStoresSurviveRestart checks that every replica's Raft log
+// is found again in its own store after a restart: a persisted core must not see
+// replayed updates twice, and the cluster must keep committing on top of the old
+// log.
+func TestPerReplicaRaftStoresSurviveRestart(t *testing.T) {
+	const updatesBeforeRestart = 10
+
+	coreDirs := map[string]string{}
+	for _, id := range []string{"node_1", "node_2", "node_3"} {
+		coreDirs[id] = filepath.Join(t.TempDir(), "cores")
+	}
+	c := newRestartCluster(t, func(nodeId string) (monstera.ApplicationCoreDescriptors, func()) {
+		s, err := store.NewBadgerStore(store.DefaultOptions(coreDirs[nodeId]))
+		require.NoError(t, err)
+		return testcore.CounterDescriptors(s), s.Close
+	})
+	c.nodeConfig.UsePerReplicaRaftStores = true
+
+	c.start()
+	for i := 1; i <= updatesBeforeRestart; i++ {
+		require.EqualValues(t, i, c.increment())
+	}
+	c.requireCounters(updatesBeforeRestart, "replicas did not converge before the restart")
+	c.stop()
+
+	for _, id := range c.nodeIds {
+		requireDir(t, filepath.Join(c.baseDirs[id], "raft", replicaOnNode(t, c.config, id)))
+	}
+
+	c.start()
+	// The counters are persisted too, so the log itself is what shows the stores
+	// were found again.
+	for _, state := range testutils.AllReplicaStates(c.trans, c.nodeIds) {
+		require.GreaterOrEqual(t, state.Stats.LastLogIndex, uint64(updatesBeforeRestart),
+			"replica %s lost its Raft log across the restart", state.ReplicaId)
+	}
+	require.EqualValues(t, updatesBeforeRestart+1, c.increment(),
+		"a restarted replica applied its Raft log to its persisted core again")
+	c.requireCounters(updatesBeforeRestart+1, "a replica diverged after the restart")
 }
 
 // TestConfigPersistsAcrossRestart checks that the applied config is persisted to

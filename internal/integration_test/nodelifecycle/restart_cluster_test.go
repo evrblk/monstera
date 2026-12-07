@@ -25,6 +25,8 @@ type restartCluster struct {
 	nodeIds []string
 
 	baseDirs map[string]string
+	// nodeConfig configures every node, at every start.
+	nodeConfig monstera.NodeConfig
 	// open builds the application cores of a node, at every start. The function
 	// it returns releases what open acquired, after the node has stopped.
 	open func(nodeId string) (monstera.ApplicationCoreDescriptors, func())
@@ -38,12 +40,13 @@ func newRestartCluster(t *testing.T, open func(nodeId string) (monstera.Applicat
 	t.Helper()
 	config := testutils.SingleShardLocalConfig(t, 3, 3)
 	c := &restartCluster{
-		t:        t,
-		config:   config,
-		shardId:  config.Applications[0].Shards[0].Id,
-		nodeIds:  []string{"node_1", "node_2", "node_3"},
-		baseDirs: map[string]string{},
-		open:     open,
+		t:          t,
+		config:     config,
+		shardId:    config.Applications[0].Shards[0].Id,
+		nodeIds:    []string{"node_1", "node_2", "node_3"},
+		baseDirs:   map[string]string{},
+		nodeConfig: monstera.DefaultMonsteraNodeConfig,
+		open:       open,
 	}
 	for _, id := range c.nodeIds {
 		c.baseDirs[id] = t.TempDir()
@@ -61,7 +64,7 @@ func (c *restartCluster) start() {
 	for _, id := range c.nodeIds {
 		descriptors, release := c.open(id)
 		c.releases = append(c.releases, release)
-		c.nodes[id] = testutils.StartLocalNodeWith(c.t, c.baseDirs[id], id, c.config, c.trans, monstera.DefaultMonsteraNodeConfig, descriptors)
+		c.nodes[id] = testutils.StartLocalNodeWith(c.t, c.baseDirs[id], id, c.config, c.trans, c.nodeConfig, descriptors)
 	}
 	testutils.RequireLeader(c.t, c.trans, c.nodeIds, nil)
 }

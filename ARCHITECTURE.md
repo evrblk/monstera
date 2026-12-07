@@ -96,7 +96,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 - `control/` — declarative reconfiguration sequences (see below): `sequence.go` (types + JSON
   load/save), `planner.go` (`PlanAddNode`, `PlanSetNodeZone`, `PlanMoveShard`, `PlanSplitShard`),
   `fold.go` (re-derive per-step configs from pinned base), `executor.go`, `gates.go`.
-- `store/badger.go` — shared `BadgerStore` (one per node, all replicas). `BatchUpdate` = WriteBatch+Flush.
+- `store/badger.go` — `BadgerStore`: one shared per node (default) or one per replica
+  (`NodeConfig.UsePerReplicaRaftStores`). `BatchUpdate` = WriteBatch+Flush.
   `NewBadgerStore(DefaultOptions(dir).WithSyncWrites(bool))`.
 - `internal/raft/` — `raft.go` (Raft wrapper: Apply timeout, leader lookup (`GetRaftLeader`,
   `WaitForNewLeader`), `GetRaftStats() RaftStats` (term/log/commit/applied indexes, LastContact),
@@ -106,7 +107,11 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   enqueueing, never the commit; exported sentinel errors so nobody imports hashicorp types),
   membership (`Bootstrap/AddVoter/RemoveServer/GetConfiguration`), snapshot install streaming via
   `snapshotSession` + `io.Pipe`), `store.go` (`HraftBadgerStore` implements hraft `LogStore`+`StableStore`
-  over shared store, keyed by `[]byte(replicaId)` prefix; caches first/last index), `transport.go`
+  over its store, keyed by `[]byte(replicaId)` prefix in both layouts; caches first/last index),
+  `stores.go` (`Stores`: owns the node's raft Badger stores — shared, or `raft/<replicaId>/` per
+  replica; `ForReplica` is idempotent so a dormant replica's `Seeder` and the Raft promoting it get
+  the same store; `Drop` deletes the prefix, or closes + removes the dir; `OpenStores` refuses a
+  `raft/` dir holding the other layout since replicas would start with empty logs), `transport.go`
   (adapts `transport.DataPlane` → hraft transport; AppendEntries pipeline with inflight cap 20),
   `codec.go`/`pbconv.go`, `metrics.go` (Raft-layer Prometheus metrics + `Collectors()`).
   **Fully encapsulates `hashicorp/raft`:** nothing outside this package imports it. Cross-boundary types
@@ -149,7 +154,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   `UNPROVISIONED` = started with no applied config; serves only admin Bootstrap + status.
 - On-disk layout (see `docs/directory-layout.md`): `config/node.json` (identity `{node_id, version}`),
   `config/cluster.json` (applied config, atomically rewritten), `raft/` (one shared Badger for all
-  replicas' log+stable store), `snapshots/<replicaId>/`, `cores/` (convention).
+  replicas' log+stable store, or `raft/<replicaId>/` Badgers with `UsePerReplicaRaftStores`),
+  `snapshots/<replicaId>/`, `cores/` (convention).
 - `Bootstrap(ctx, nodeId, config)`: rejects a different nodeId once provisioned; same/empty id is a
   no-op success (does NOT downgrade applied config). Write order matters: `cluster.json` first, then
   `node.json` as the **commit marker** — a crash in between leaves the node re-bootstrappable; an
@@ -164,8 +170,11 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   `refreshTransportConfig` → `reconcileRaftMembership` → version gauge.
 - `reconcileReplicasLocked` (holds `mu`): creates replicas newly assigned to this node (NOT
   raft-bootstrapped — they join when the leader adds them as voter); removes unassigned ones:
-  `Close` + `raftStore.DropPrefix(replicaId)` + delete snapshot dir. Delete-last is safe because
-  replica ids are never reused.
+  `Close` + `raftStores.Drop(replicaId)` (`DeletePrefix` in the shared layout, close + `RemoveAll` of
+  the replica's dir in the per-replica one) + delete snapshot dir. Delete-last is safe because replica ids
+  are never reused, and `Close` has already shut Raft down, so nothing writes to the store being dropped.
+  Per-replica stores are opened lazily in `reconcileReplicasLocked`/`promoteSeededChildren` (and for dormant
+  replicas), closed by `Drop` and by `Node.Stop` after replicas close.
 - `bootstrapShards` (holds `mu`): only the shard's FIRST replica's node bootstraps the Raft group
   (deterministic), and only if not already bootstrapped.
 - `reconcileRaftMembership` (no `mu` during RPCs): on shards this node **leads**, diffs desired member
@@ -335,7 +344,7 @@ instead of letting a misplaced worker fail tick after tick). No leadership hand-
   `nodelifecycle/replay_test.go` (non-idempotent `testcore.CounterCore`, full-cluster restart, with and without a
   snapshot; `testcore.PowerLossCounterCore` over a disk that drops unsynced writes — and a negative control with
   the sync left out), `replica_replay_test.go` (floor, frozen replicas) and `splitter_resume_test.go`.
-- Raft log store **must be durable**: `WithSyncWrites(true)`. `node.go` sets it for the raft store;
+- Raft log store **must be durable**: `WithSyncWrites(true)`. `internal/raft/stores.go` sets it for every raft store;
   `store.DefaultOptions` defaults to `false` (footgun for any new raft-store caller).
 - Config `Version` is the cluster-wide monotonic clock: providers adopt highest, transitions must
   increase it, executor convergence and drift checks compare it.

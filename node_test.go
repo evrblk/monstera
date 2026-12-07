@@ -36,7 +36,7 @@ func TestNodeGetClusterConfigReturnsClone(t *testing.T) {
 func TestNewNodeDefaultsNonPositiveConfig(t *testing.T) {
 	node, err := NewNode(t.TempDir(), ApplicationCoreDescriptors{}, NodeConfig{UseInMemoryRaftStore: true}, nil)
 	require.NoError(t, err)
-	defer node.raftStore.Close()
+	defer node.raftStores.Close()
 
 	expected := DefaultMonsteraNodeConfig
 	expected.UseInMemoryRaftStore = true
@@ -44,14 +44,16 @@ func TestNewNodeDefaultsNonPositiveConfig(t *testing.T) {
 }
 
 // TestNodeConfigWithDefaultsKeepsExplicitValues makes sure defaulting only fills
-// gaps and never overrides what the caller asked for. UseInMemoryRaftStore is a
-// bool with no default: false is a meaningful choice, not an unset field.
+// gaps and never overrides what the caller asked for. UseInMemoryRaftStore and
+// UsePerReplicaRaftStores are bools with no default: false is a meaningful choice,
+// not an unset field.
 func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 	cfg := NodeConfig{
 		MaxHops:                     1,
 		MaxReadTimeout:              2,
 		MaxUpdateTimeout:            3,
 		UseInMemoryRaftStore:        true,
+		UsePerReplicaRaftStores:     true,
 		MembershipReconcileInterval: 4,
 		MetricsSampleInterval:       5,
 		SnapshotSessionTimeout:      6,
@@ -70,6 +72,7 @@ func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 	require.Equal(t, cfg, cfg.withDefaults())
 
 	require.False(t, NodeConfig{}.withDefaults().UseInMemoryRaftStore)
+	require.False(t, NodeConfig{}.withDefaults().UsePerReplicaRaftStores)
 }
 
 // TestNodeConfigWorkerStallTimeout pins the one worker knob whose zero and

@@ -2,6 +2,7 @@ package nodelifecycle
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/evrblk/monstera"
 	"github.com/evrblk/monstera/cluster"
+	"github.com/evrblk/monstera/internal/integration_test/testcore"
 	"github.com/evrblk/monstera/internal/integration_test/testutils"
 	"github.com/evrblk/monstera/transport/local"
 )
@@ -20,6 +22,17 @@ import (
 // Raft group. Driven directly through Node.UpdateClusterConfig over the local
 // transport.
 func TestReconcileAddAndRemoveReplica(t *testing.T) {
+	t.Run("shared raft store", func(t *testing.T) {
+		testReconcileAddAndRemoveReplica(t, false)
+	})
+	// With a Raft store per replica, creating a replica creates its store dir and
+	// removing the replica deletes it.
+	t.Run("raft store per replica", func(t *testing.T) {
+		testReconcileAddAndRemoveReplica(t, true)
+	})
+}
+
+func testReconcileAddAndRemoveReplica(t *testing.T, perReplicaStores bool) {
 	// 4 nodes; one shard with 3 replicas on node_1/2/3. node_4 hosts nothing yet.
 	config := testutils.SingleShardLocalConfig(t, 4, 3)
 	shardId := config.Applications[0].Shards[0].Id
@@ -27,12 +40,20 @@ func TestReconcileAddAndRemoveReplica(t *testing.T) {
 	trans := local.NewLocalTransport()
 	t.Cleanup(func() { _ = trans.Close() })
 
+	// The per-replica layout is checked on disk; the shared one stays in memory.
+	nodeConfig := monstera.DefaultMonsteraNodeConfig
+	nodeConfig.UseInMemoryRaftStore = !perReplicaStores
+	nodeConfig.UsePerReplicaRaftStores = perReplicaStores
+
 	nodes := map[string]*monstera.Node{}
+	baseDirs := map[string]string{}
 	for _, n := range config.Nodes {
-		node := testutils.StartLocalNode(t, t.TempDir(), n.Id, config, trans, true)
+		baseDirs[n.Id] = t.TempDir()
+		node := testutils.StartLocalNodeWith(t, baseDirs[n.Id], n.Id, config, trans, nodeConfig, testcore.NopDescriptors())
 		nodes[n.Id] = node
 		t.Cleanup(node.Stop)
 	}
+	replica4Store := filepath.Join(baseDirs["node_4"], "raft", "replica_4")
 	nodeIds := []string{"node_1", "node_2", "node_3", "node_4"}
 
 	// Wait for a leader, then commit a few entries so catch-up is meaningful.
@@ -66,6 +87,9 @@ func TestReconcileAddAndRemoveReplica(t *testing.T) {
 		r4, ok := testutils.FindReplicaState(states, "replica_4")
 		return ok && r4.Stats.AppliedIndex >= leader.Stats.CommitIndex && r4.Stats.CommitIndex > 0
 	}, 20*time.Second, 200*time.Millisecond, "replica_4 did not join and catch up")
+	if perReplicaStores {
+		requireDir(t, replica4Store)
+	}
 
 	// --- Remove replica_4 (remove-only transition) ---
 	v3 := proto.Clone(v2).(*cluster.Config)
@@ -84,6 +108,9 @@ func TestReconcileAddAndRemoveReplica(t *testing.T) {
 		leader, ok := testutils.FindLeader(states)
 		return ok && leader.Stats.NumPeers == 2
 	}, 20*time.Second, 200*time.Millisecond, "replica_4 was not removed / group did not shrink")
+	if perReplicaStores {
+		require.NoDirExists(t, replica4Store)
+	}
 }
 
 func removeReplica(t *testing.T, c *cluster.Config, shardId, replicaId string) {

@@ -21,7 +21,6 @@ import (
 	"github.com/evrblk/monstera/cluster"
 	"github.com/evrblk/monstera/internal/raft"
 	"github.com/evrblk/monstera/internal/shardworker"
-	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport"
 )
 
@@ -75,8 +74,10 @@ type Node struct {
 
 	trans transport.DataPlane
 
-	// raftStore is a persistent store shared by all replicas to store Raft log entries.
-	raftStore *store.BadgerStore
+	// raftStores hands out the stores that hold the Raft log entries and stable
+	// state of the replicas: one store shared by all replicas, or one per replica
+	// (see NodeConfig.UsePerReplicaRaftStores).
+	raftStores *raft.Stores
 
 	nodeConfig NodeConfig
 
@@ -194,6 +195,20 @@ type NodeConfig struct {
 	// store is not durable.
 	UseInMemoryRaftStore bool
 
+	// UsePerReplicaRaftStores set to `true` gives every replica its own Badger
+	// store for its Raft log and stable state, in the directory raft/<replicaId>
+	// of the node's data dir. The default (`false`) keeps the Raft state of all
+	// replicas in a single Badger store in raft/, isolated by key prefix.
+	//
+	// A single store keeps memory and file handle use low. Separate stores keep
+	// replicas from sharing compaction and value log GC, and make removing a
+	// replica a directory delete, at the cost of a full Badger instance
+	// (memtables, block cache, background goroutines) per replica.
+	//
+	// The two layouts are not interchangeable: a node refuses to start when raft/
+	// holds the other one, since its replicas would come up with empty logs.
+	UsePerReplicaRaftStores bool
+
 	// MembershipReconcileInterval is how often a node re-checks, for each shard it
 	// leads, that the Raft group membership matches the cluster config (adding or
 	// removing voters as needed). The reconcile is idempotent and cheap when there
@@ -281,7 +296,8 @@ var DefaultMonsteraNodeConfig = NodeConfig{
 	MaxReadTimeout:   defaultMaxReadTimeout,
 	MaxUpdateTimeout: defaultMaxUpdateTimeout,
 
-	UseInMemoryRaftStore: false,
+	UseInMemoryRaftStore:    false,
+	UsePerReplicaRaftStores: false,
 
 	MembershipReconcileInterval: defaultMembershipReconcileInterval,
 	MetricsSampleInterval:       defaultMetricsSampleInterval,
@@ -420,7 +436,7 @@ func (n *Node) stopWorkers() {
 }
 
 // Stop shuts the node down: it stops serving, closes the transport and every
-// hosted replica, and closes the shared Raft store. It is safe to call more than
+// hosted replica, and closes the Raft stores. It is safe to call more than
 // once.
 func (n *Node) Stop() {
 	n.smu.Lock()
@@ -469,7 +485,7 @@ func (n *Node) Stop() {
 
 	n.logger.Printf("Monstera Node stopped")
 
-	n.raftStore.Close()
+	n.raftStores.Close()
 	n.coreLogQueue.close()
 }
 
@@ -1403,13 +1419,17 @@ func (n *Node) reconcileReplicasLocked() error {
 				// (activating -> active) will catch up with reality.
 				continue
 			}
+			raftStore, err := n.raftStores.ForReplica(id)
+			if err != nil {
+				return fmt.Errorf("dormant replica %s (shard %s): %w", id, p.shard.Id, err)
+			}
 			n.dormant[id] = &dormantReplica{
 				applicationName: p.app.Name,
 				shardId:         p.shard.Id,
 				parentShardId:   p.shard.ParentId,
 				replicaId:       id,
 				coreType:        coreDescriptor.CoreType,
-				seeder:          raft.NewSeeder(n.baseDir, id, n.raftStore),
+				seeder:          raft.NewSeeder(n.baseDir, id, raftStore),
 			}
 			n.logger.Printf("Created dormant replica %s (activating shard %s, parent %s)", id, p.shard.Id, p.shard.ParentId)
 			continue
@@ -1428,11 +1448,16 @@ func (n *Node) reconcileReplicasLocked() error {
 			applicationCore.Close()
 			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
 		}
+		raftStore, err := n.raftStores.ForReplica(id)
+		if err != nil {
+			applicationCore.Close()
+			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
+		}
 		if _, ok := n.dormant[id]; ok {
 			delete(n.dormant, id)
 			n.logger.Printf("Promoting seeded replica %s (shard %s)", id, p.shard.Id)
 		}
-		rep, err := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, n.raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, p.app.Implementation, p.shard, n.workerRt)
+		rep, err := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, p.app.Implementation, p.shard, n.workerRt)
 		if err != nil {
 			applicationCore.Close()
 			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
@@ -1638,10 +1663,16 @@ func (n *Node) promoteSeededChildren(childReplicaIds []string) error {
 			return fmt.Errorf("promoting replica %s: %w", id, err)
 		}
 
+		raftStore, err := n.raftStores.ForReplica(id)
+		if err != nil {
+			core.Close()
+			return fmt.Errorf("promoting replica %s: %w", id, err)
+		}
+
 		// The Seeder must be discarded before the live Raft is constructed.
 		delete(n.dormant, id)
 
-		rep, err := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, n.raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, implementation, shard, n.workerRt)
+		rep, err := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, implementation, shard, n.workerRt)
 		if err != nil {
 			core.Close()
 			return fmt.Errorf("promoting replica %s: %w", id, err)
@@ -1664,13 +1695,12 @@ func (n *Node) stopSplitters() {
 	}
 }
 
-// dropReplicaData deletes a replica's durable state: its prefix in the shared
-// raft store and its snapshot directory. It uses DeletePrefix (not DropPrefix,
-// which would block the raft-log writes of every other replica on this node).
-// Failures are logged, not returned — leftover data of a removed replica is
-// unreachable (ids are never reused).
+// dropReplicaData deletes a replica's durable state: its Raft state (its prefix
+// in the shared raft store, or its own store) and its snapshot directory. The
+// replica's Raft must already be shut down. Failures are logged, not returned —
+// leftover data of a removed replica is unreachable (ids are never reused).
 func (n *Node) dropReplicaData(id string) {
-	if err := n.raftStore.DeletePrefix([]byte(id)); err != nil {
+	if err := n.raftStores.Drop(id); err != nil {
 		n.logger.Printf("error dropping raft data for replica %s: %v", id, err)
 	}
 	if err := os.RemoveAll(filepath.Join(n.baseDir, "snapshots", id)); err != nil {
@@ -1929,8 +1959,10 @@ func isUnavailableError(err error) bool {
 // from disk. config/node.json is the provisioning marker: when it is present the
 // node loads its applied cluster config (config/cluster.json) and runs as that node.
 // When it is absent the node comes up UNPROVISIONED and serves only Bootstrap, which
-// assigns its identity and installs the initial config. It opens the shared Raft
-// store (durable on disk, or in-memory when NodeConfig.UseInMemoryRaftStore is set).
+// assigns its identity and installs the initial config. It sets up the Raft
+// stores (durable on disk, or in-memory when NodeConfig.UseInMemoryRaftStore is set):
+// the shared store is opened here, per-replica stores (NodeConfig.UsePerReplicaRaftStores)
+// when each replica is created.
 // Call Start to load replicas and begin serving.
 //
 // Non-positive nodeConfig fields are replaced by their defaults, so a hand-built
@@ -1946,13 +1978,7 @@ func NewNode(baseDir string, coreDescriptors ApplicationCoreDescriptors, nodeCon
 		}
 	}
 
-	var raftStore *store.BadgerStore
-	var err error
-	if nodeConfig.UseInMemoryRaftStore {
-		raftStore, err = store.NewBadgerInMemoryStore()
-	} else {
-		raftStore, err = store.NewBadgerStore(store.DefaultOptions(filepath.Join(baseDir, "raft")).WithSyncWrites(true))
-	}
+	raftStores, err := raft.OpenStores(filepath.Join(baseDir, "raft"), nodeConfig.UsePerReplicaRaftStores, nodeConfig.UseInMemoryRaftStore)
 	if err != nil {
 		return nil, err
 	}
@@ -1998,7 +2024,7 @@ func NewNode(baseDir string, coreDescriptors ApplicationCoreDescriptors, nodeCon
 		dormant:         make(map[string]*dormantReplica),
 		splitters:       make(map[string]*splitter),
 		trans:           trans,
-		raftStore:       raftStore,
+		raftStores:      raftStores,
 		nodeConfig:      nodeConfig,
 		coreLogDest:     coreLogDest,
 		coreLogQueue:    newCoreLogQueue(coreLogDest, 0),

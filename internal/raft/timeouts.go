@@ -24,6 +24,13 @@ const (
 	// of an idle cluster, while a follower read stays stale for at most half a second
 	// after writes stop.
 	DefaultCommitTimeout = 250 * time.Millisecond
+
+	// DefaultLeaderLeaseTimeout is how long a leader may go without contact from a
+	// quorum of its group before it steps down (hashicorp/raft's own default). It is
+	// the default only while it fits: hashicorp/raft rejects a lease longer than the
+	// heartbeat timeout, so with a heartbeat timeout below it the default is the
+	// heartbeat timeout.
+	DefaultLeaderLeaseTimeout = 500 * time.Millisecond
 )
 
 // Timeouts are the timers of one Raft replica. A zero field means its default.
@@ -49,6 +56,16 @@ type Timeouts struct {
 	// be right after writes stop. Replication of new writes is not delayed: it is
 	// triggered immediately, not by this timer.
 	Commit time.Duration
+
+	// LeaderLease is how long a leader may go without contact from a quorum of its
+	// group before it steps down. A leader checks about once per lease. Until it
+	// steps down, a leader cut off from its quorum goes on serving reads as leader
+	// and accepting updates that cannot commit, so a shorter lease bounds that
+	// sooner; a longer one makes a leader less likely to step down over a pause (a
+	// long GC, a stalled disk) that does not cost it its quorum. It must not exceed
+	// Heartbeat, so that the leader gives up before its followers elect another.
+	// Zero means DefaultLeaderLeaseTimeout, or Heartbeat if that is shorter.
+	LeaderLease time.Duration
 }
 
 // DefaultTimeouts returns the default timers.
@@ -57,6 +74,8 @@ func DefaultTimeouts() Timeouts {
 		Election:  DefaultElectionTimeout,
 		Heartbeat: DefaultHeartbeatTimeout,
 		Commit:    DefaultCommitTimeout,
+
+		LeaderLease: DefaultLeaderLeaseTimeout,
 	}
 }
 
@@ -71,11 +90,15 @@ func (t Timeouts) WithDefaults() Timeouts {
 	if t.Commit <= 0 {
 		t.Commit = DefaultCommitTimeout
 	}
+	if t.LeaderLease <= 0 {
+		t.LeaderLease = min(DefaultLeaderLeaseTimeout, t.Heartbeat)
+	}
 	return t
 }
 
 // Validate reports whether t (with defaults applied) is accepted by
-// hashicorp/raft, which has hard lower bounds and requires Election >= Heartbeat.
+// hashicorp/raft, which has hard lower bounds, requires Election >= Heartbeat, and
+// does not accept a leader lease longer than Heartbeat.
 func (t Timeouts) Validate() error {
 	t = t.WithDefaults()
 
@@ -83,17 +106,15 @@ func (t Timeouts) Validate() error {
 	cfg.LocalID = "validate"
 	t.apply(cfg)
 	if err := hraft.ValidateConfig(cfg); err != nil {
-		return fmt.Errorf("raft timeouts (election %s, heartbeat %s, commit %s): %w", t.Election, t.Heartbeat, t.Commit, err)
+		return fmt.Errorf("raft timeouts (election %s, heartbeat %s, commit %s, leader lease %s): %w", t.Election, t.Heartbeat, t.Commit, t.LeaderLease, err)
 	}
 	return nil
 }
 
-// apply sets the timers on cfg. hashicorp/raft rejects a leader lease longer than
-// the heartbeat timeout, so the lease (500ms by default) is shortened when the
-// heartbeat timeout is below it.
+// apply sets the timers on cfg. t must have its defaults applied.
 func (t Timeouts) apply(cfg *hraft.Config) {
 	cfg.ElectionTimeout = t.Election
 	cfg.HeartbeatTimeout = t.Heartbeat
 	cfg.CommitTimeout = t.Commit
-	cfg.LeaderLeaseTimeout = min(cfg.LeaderLeaseTimeout, t.Heartbeat)
+	cfg.LeaderLeaseTimeout = t.LeaderLease
 }

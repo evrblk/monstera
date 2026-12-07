@@ -269,6 +269,19 @@ type NodeConfig struct {
 	// serve fresher reads, at the cost of idle CPU. Zero means the default, 250ms.
 	RaftCommitTimeout time.Duration
 
+	// RaftLeaderLeaseTimeout is how long a Raft leader may go without contact from
+	// a quorum of its group before it steps down (it checks about once per lease).
+	// Until it does, a leader cut off from its quorum goes on serving reads as the
+	// leader, which a follower that cannot reach it will not, and accepting updates
+	// that cannot commit; a shorter lease ends that sooner. A longer one makes a
+	// leader less likely to step down over a pause that does not cost it its quorum
+	// (a long GC, a stalled disk), which costs a leadership change each time.
+	//
+	// It must not exceed RaftHeartbeatTimeout, so that the old leader gives up
+	// before its followers elect a new one, and not be below 5ms. Zero means 500ms,
+	// or RaftHeartbeatTimeout if that is shorter.
+	RaftLeaderLeaseTimeout time.Duration
+
 	// MembershipReconcileInterval is how often a node re-checks, for each shard it
 	// leads, that the Raft group membership matches the cluster config (adding or
 	// removing voters as needed). The reconcile is idempotent and cheap when there
@@ -361,6 +374,9 @@ var DefaultMonsteraNodeConfig = NodeConfig{
 	RaftElectionTimeout:  raft.DefaultElectionTimeout,
 	RaftHeartbeatTimeout: raft.DefaultHeartbeatTimeout,
 	RaftCommitTimeout:    raft.DefaultCommitTimeout,
+	// RaftLeaderLeaseTimeout is left zero: its default (500ms) depends on
+	// RaftHeartbeatTimeout, which it may not exceed, so a copy of this config with
+	// a shorter heartbeat timeout stays valid.
 
 	MembershipReconcileInterval: defaultMembershipReconcileInterval,
 	MetricsSampleInterval:       defaultMetricsSampleInterval,
@@ -412,6 +428,9 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.RaftCommitTimeout <= 0 {
 		c.RaftCommitTimeout = raft.DefaultCommitTimeout
 	}
+	if c.RaftLeaderLeaseTimeout <= 0 {
+		c.RaftLeaderLeaseTimeout = min(raft.DefaultLeaderLeaseTimeout, c.RaftHeartbeatTimeout)
+	}
 	if c.WorkerPollInterval <= 0 {
 		c.WorkerPollInterval = defaultWorkerPollInterval
 	}
@@ -451,6 +470,8 @@ func (c NodeConfig) raftTimeouts() raft.Timeouts {
 		Election:  c.RaftElectionTimeout,
 		Heartbeat: c.RaftHeartbeatTimeout,
 		Commit:    c.RaftCommitTimeout,
+
+		LeaderLease: c.RaftLeaderLeaseTimeout,
 	}
 }
 

@@ -9,8 +9,8 @@
 // It is skipped unless MONSTERA_PROFILE_MODE is set. Knobs (environment):
 //
 //	MONSTERA_PROFILE_RAFT_STORE BadgerPerNode (default) | BadgerPerReplica | RaftWal
-//	MONSTERA_PROFILE_ELECTION_TIMEOUT / _HEARTBEAT_TIMEOUT / _COMMIT_TIMEOUT
-//	                            NodeConfig Raft timers (defaults: 2s / 2s / 50ms)
+//	MONSTERA_PROFILE_ELECTION_TIMEOUT / _HEARTBEAT_TIMEOUT / _COMMIT_TIMEOUT / _LEADER_LEASE_TIMEOUT
+//	                            NodeConfig Raft timers (defaults: 2s / 2s / 250ms / 500ms)
 //	MONSTERA_PROFILE_NODES      node count (5)
 //	MONSTERA_PROFILE_SHARDS     shard count (120)
 //	MONSTERA_PROFILE_REPLICAS   replicas per shard (3)
@@ -136,6 +136,7 @@ func TestClusterProfile(t *testing.T) {
 	nodeConfig.RaftElectionTimeout = envDuration("MONSTERA_PROFILE_ELECTION_TIMEOUT", nodeConfig.RaftElectionTimeout)
 	nodeConfig.RaftHeartbeatTimeout = envDuration("MONSTERA_PROFILE_HEARTBEAT_TIMEOUT", nodeConfig.RaftHeartbeatTimeout)
 	nodeConfig.RaftCommitTimeout = envDuration("MONSTERA_PROFILE_COMMIT_TIMEOUT", nodeConfig.RaftCommitTimeout)
+	nodeConfig.RaftLeaderLeaseTimeout = envDuration("MONSTERA_PROFILE_LEADER_LEASE_TIMEOUT", nodeConfig.RaftLeaderLeaseTimeout)
 	nodes := envInt("MONSTERA_PROFILE_NODES", 5)
 	shards := envInt("MONSTERA_PROFILE_SHARDS", 120)
 	replicas := envInt("MONSTERA_PROFILE_REPLICAS", 3)

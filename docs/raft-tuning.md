@@ -20,16 +20,27 @@ error naming the field. A zero or negative duration means the default.
 | `NodeConfig` field | Default | |
 |---|---|---|
 | `RaftElectionTimeout` | 2s | How long a follower waits without hearing from a leader before it starts an election. Must not be smaller than `RaftHeartbeatTimeout`. |
-| `RaftHeartbeatTimeout` | 2s | How long a follower waits without contact from its leader before it considers the leader lost. The leader sends a heartbeat to each follower ten times as often. A leader that cannot reach a quorum steps down after about `min(RaftHeartbeatTimeout, 500ms)`. |
+| `RaftHeartbeatTimeout` | 2s | How long a follower waits without contact from its leader before it considers the leader lost. The leader sends a heartbeat to each follower ten times as often. |
 | `RaftCommitTimeout` | 250ms | How often a leader with nothing to replicate still sends each follower an `AppendEntries`, only so that followers learn the leader's commit index. |
+| `RaftLeaderLeaseTimeout` | 500ms, or `RaftHeartbeatTimeout` if that is shorter | How long a leader may go without contact from a quorum of its group before it steps down. It must not exceed `RaftHeartbeatTimeout`, and not be below 5ms. |
 
-Every timer is randomized by Raft to between one and two times its value, so that replicas do not all fire at once.
+The election, heartbeat and commit timers are randomized by Raft to between one and two times their value, so that
+replicas do not all fire at once. The leader lease is not: a leader checks it about once per lease.
 
 **Failover time** is set by the election and heartbeat timeouts. After a leader dies, its followers wait at least
 `RaftHeartbeatTimeout` before they campaign, so a new leader appears a little over that later. Shorter timeouts fail
 over faster, but a leader that is merely slow (a long GC pause, a saturated disk) is more likely to be deposed, which
 costs a leadership change. Set both together: lowering only the election timeout below the default heartbeat timeout is
 rejected.
+
+**`RaftLeaderLeaseTimeout` bounds a leader that has lost its quorum.** A leader checks, about once per lease, that
+a quorum of its group has been in contact within the lease, and steps down if not. Until then it goes on acting as the
+leader: it serves reads that do not allow followers (they are answered by whichever replica believes it is the leader,
+with no check against the quorum) and accepts updates that cannot commit. A shorter lease ends that sooner. A longer
+one makes the leader less likely to step down over a pause that does not cost it its quorum (a long GC, a stalled disk),
+and every step-down is a leadership change. The lease must not exceed `RaftHeartbeatTimeout`, so that the old leader
+gives up before its followers elect a new one. Left unset it is 500ms, or the heartbeat timeout if that is shorter, so
+lowering only the heartbeat timeout works.
 
 **`RaftCommitTimeout` sets the idle message rate.** Every shard's leader sends every follower one message per
 `RaftCommitTimeout`, whether or not anything changed. With 120 shards of 3 replicas that is thousands of messages per

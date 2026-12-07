@@ -40,8 +40,11 @@ func TestNewNodeDefaultsNonPositiveConfig(t *testing.T) {
 	require.NoError(t, err)
 	defer node.raftStores.Close()
 
-	expected := DefaultMonsteraNodeConfig
+	// DefaultMonsteraNodeConfig leaves RaftLeaderLeaseTimeout unset, since its default
+	// follows the heartbeat timeout; defaulting fills it in.
+	expected := DefaultMonsteraNodeConfig.withDefaults()
 	expected.RaftStore = RaftStoreInMemory
+	require.Equal(t, 500*time.Millisecond, expected.RaftLeaderLeaseTimeout)
 	require.Equal(t, expected, node.nodeConfig)
 }
 
@@ -58,6 +61,7 @@ func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 		RaftElectionTimeout:         16,
 		RaftHeartbeatTimeout:        17,
 		RaftCommitTimeout:           18,
+		RaftLeaderLeaseTimeout:      19,
 		MembershipReconcileInterval: 4,
 		MetricsSampleInterval:       5,
 		SnapshotSessionTimeout:      6,
@@ -100,8 +104,27 @@ func TestNodeConfigRaftTimeoutDefaults(t *testing.T) {
 	require.Equal(t, 50*time.Millisecond, cfg.RaftCommitTimeout)
 
 	// Explicit values reach the Raft layer unchanged.
-	cfg = NodeConfig{RaftElectionTimeout: 6 * time.Second, RaftHeartbeatTimeout: 3 * time.Second, RaftCommitTimeout: 500 * time.Millisecond}.withDefaults()
-	require.Equal(t, raft.Timeouts{Election: 6 * time.Second, Heartbeat: 3 * time.Second, Commit: 500 * time.Millisecond}, cfg.raftTimeouts())
+	cfg = NodeConfig{RaftElectionTimeout: 6 * time.Second, RaftHeartbeatTimeout: 3 * time.Second, RaftCommitTimeout: 500 * time.Millisecond, RaftLeaderLeaseTimeout: time.Second}.withDefaults()
+	require.Equal(t, raft.Timeouts{Election: 6 * time.Second, Heartbeat: 3 * time.Second, Commit: 500 * time.Millisecond, LeaderLease: time.Second}, cfg.raftTimeouts())
+}
+
+// The leader lease defaults to 500ms, or to the heartbeat timeout when that is
+// shorter, since it may not exceed it. So a config that only shortens the heartbeat
+// timeout, typically a copy of DefaultMonsteraNodeConfig, stays valid.
+func TestNodeConfigLeaderLeaseDefault(t *testing.T) {
+	require.Equal(t, 500*time.Millisecond, NodeConfig{}.withDefaults().RaftLeaderLeaseTimeout)
+
+	cfg := DefaultMonsteraNodeConfig
+	require.Zero(t, cfg.RaftLeaderLeaseTimeout)
+	cfg.RaftElectionTimeout = 300 * time.Millisecond
+	cfg.RaftHeartbeatTimeout = 200 * time.Millisecond
+	cfg = cfg.withDefaults()
+	require.Equal(t, 200*time.Millisecond, cfg.RaftLeaderLeaseTimeout)
+	require.NoError(t, cfg.validate())
+
+	// Explicit stays.
+	cfg = NodeConfig{RaftLeaderLeaseTimeout: 100 * time.Millisecond}.withDefaults()
+	require.Equal(t, 100*time.Millisecond, cfg.RaftLeaderLeaseTimeout)
 }
 
 func TestNodeConfigValidate(t *testing.T) {
@@ -121,6 +144,9 @@ func TestNodeConfigValidate(t *testing.T) {
 		"election below default":   {NodeConfig{RaftElectionTimeout: time.Second}, "ElectionTimeout"},
 		"heartbeat too low":        {NodeConfig{RaftElectionTimeout: time.Second, RaftHeartbeatTimeout: time.Millisecond}, "HeartbeatTimeout"},
 		"commit too low":           {NodeConfig{RaftCommitTimeout: time.Microsecond}, "CommitTimeout"},
+		"explicit lease":           {NodeConfig{RaftLeaderLeaseTimeout: 100 * time.Millisecond}, ""},
+		"lease above heartbeat":    {NodeConfig{RaftLeaderLeaseTimeout: 3 * time.Second}, "LeaderLeaseTimeout"},
+		"lease below 5ms":          {NodeConfig{RaftLeaderLeaseTimeout: time.Millisecond}, "LeaderLeaseTimeout"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := tc.cfg.withDefaults().validate()
@@ -139,6 +165,7 @@ func TestNewNodeRejectsInvalidConfig(t *testing.T) {
 	for name, cfg := range map[string]NodeConfig{
 		"election below heartbeat": {RaftStore: RaftStoreInMemory, RaftElectionTimeout: time.Second, RaftHeartbeatTimeout: 3 * time.Second},
 		"unknown store type":       {RaftStore: RaftStoreType(42)},
+		"lease above heartbeat":    {RaftStore: RaftStoreInMemory, RaftLeaderLeaseTimeout: 5 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			node, err := NewNode(t.TempDir(), ApplicationCoreDescriptors{}, cfg, nil)

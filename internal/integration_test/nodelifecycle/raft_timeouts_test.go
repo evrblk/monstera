@@ -114,3 +114,75 @@ func TestRaftElectionAndHeartbeatTimeoutBoundFailover(t *testing.T) {
 	// kill, and is at least 2s).
 	require.Less(t, time.Since(stopped), 1500*time.Millisecond, "failover is as slow as with the default timeouts")
 }
+
+// leaderNodeOf returns the id of the node hosting the leader of the cluster's one shard.
+func leaderNodeOf(t *testing.T, c *restartCluster) string {
+	t.Helper()
+	leader, ok := testutils.FindLeader(testutils.AllReplicaStates(c.trans, c.nodeIds))
+	require.True(t, ok)
+	for _, id := range c.nodeIds {
+		if replicaOnNode(t, c.config, id) == leader.ReplicaId {
+			return id
+		}
+	}
+	t.Fatalf("no node hosts leader replica %s", leader.ReplicaId)
+	return ""
+}
+
+// TestRaftLeaderLeaseBoundsLeaderWithoutQuorum checks that NodeConfig's
+// RaftLeaderLeaseTimeout reaches Raft. A leader that has lost contact with its
+// followers steps down once the lease runs out: with both followers gone, a short
+// lease ends the leader's leadership quickly, and a lease as long as the (long)
+// heartbeat timeout lets it carry on being leader for seconds.
+func TestRaftLeaderLeaseBoundsLeaderWithoutQuorum(t *testing.T) {
+	// The follower side is set long, so that nothing but the lease decides.
+	setup := func(t *testing.T, lease time.Duration) (c *restartCluster, leaderNode string) {
+		c = newCounterCluster(t)
+		c.nodeConfig.RaftElectionTimeout = 4 * time.Second
+		c.nodeConfig.RaftHeartbeatTimeout = 4 * time.Second
+		c.nodeConfig.RaftLeaderLeaseTimeout = lease
+		c.start()
+		require.EqualValues(t, 1, c.increment())
+
+		leaderNode = leaderNodeOf(t, c)
+		for _, id := range c.nodeIds {
+			if id != leaderNode {
+				c.nodes[id].Stop()
+			}
+		}
+		return c, leaderNode
+	}
+	t.Run("short lease", func(t *testing.T) {
+		c, leaderNode := setup(t, 250*time.Millisecond)
+		stopped := time.Now()
+
+		require.Eventually(t, func() bool {
+			_, stillLeader := testutils.FindLeader(testutils.AllReplicaStates(c.trans, []string{leaderNode}))
+			return !stillLeader
+		}, 20*time.Second, 25*time.Millisecond, "the leader never stepped down")
+
+		// With the default lease of 500ms it could not be sooner than ~0.5s after its
+		// last contact with a follower, and it is not sooner than the lease here
+		// either; what matters is that it is far from the 4s of the heartbeat timeout.
+		require.Less(t, time.Since(stopped), 2*time.Second, "the leader held on as if the lease were as long as the heartbeat timeout")
+	})
+
+	t.Run("long lease", func(t *testing.T) {
+		c, leaderNode := setup(t, 4*time.Second)
+		stopped := time.Now()
+
+		// The followers' last contact was at most a heartbeat interval (<= 0.8s) before
+		// they stopped, so the lease cannot run out before ~3.2s from now.
+		require.Never(t, func() bool {
+			_, stillLeader := testutils.FindLeader(testutils.AllReplicaStates(c.trans, []string{leaderNode}))
+			return !stillLeader
+		}, 2500*time.Millisecond, 50*time.Millisecond, "the leader stepped down within its lease")
+
+		// And it does step down once the lease has run out.
+		require.Eventually(t, func() bool {
+			_, stillLeader := testutils.FindLeader(testutils.AllReplicaStates(c.trans, []string{leaderNode}))
+			return !stillLeader
+		}, 20*time.Second, 50*time.Millisecond, "the leader never stepped down")
+		require.Greater(t, time.Since(stopped), 3*time.Second)
+	})
+}

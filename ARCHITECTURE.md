@@ -130,7 +130,10 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   a lying-disk negative control, crash during first open) and `nodelifecycle/raft_wal_powerloss_test.go` (a
   3-node cluster under write load; the in-memory core is rebuilt from the log, so it measures the log), `timeouts.go`
   (`Timeouts{Election, Heartbeat, Commit}` = `NodeConfig.Raft*Timeout`, defaults 2s/2s/250ms, validated with
-  `hraft.ValidateConfig`; the leader lease is shortened to the heartbeat timeout when that is below 500ms),
+  `hraft.ValidateConfig`; `LeaderLease` = `NodeConfig.RaftLeaderLeaseTimeout`, zero means 500ms or `Heartbeat` if
+  shorter because hraft rejects a lease longer than the heartbeat timeout, so `DefaultMonsteraNodeConfig` leaves it
+  zero; a leader that lost its quorum keeps serving leader reads, which are not checked against a quorum, until its
+  next lease check),
   `transport.go` (adapts `transport.DataPlane` → hraft transport; AppendEntries pipeline with inflight cap 20),
   `codec.go`/`pbconv.go`, `metrics.go` (Raft-layer Prometheus metrics + `Collectors()`).
   **Fully encapsulates `hashicorp/raft`:** nothing outside this package imports it. Cross-boundary types

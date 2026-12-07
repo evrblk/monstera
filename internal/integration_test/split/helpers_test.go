@@ -34,6 +34,22 @@ type coreCase struct {
 	newDescriptors func(s *store.BadgerStore) monstera.ApplicationCoreDescriptors
 }
 
+// raftStoreCase parameterizes a split test by how nodes store their Raft state.
+type raftStoreCase struct {
+	name string
+	kind monstera.RaftStoreType
+}
+
+// raftStoreCases returns the Raft store types a split must work on: the default
+// Badger layout, and raft-wal, whose append-only log and one-instance-per-replica
+// layout the split's seeding, restart and promotion paths must cope with.
+func raftStoreCases() []raftStoreCase {
+	return []raftStoreCase{
+		{"BadgerPerNode", monstera.RaftStoreBadgerPerNode},
+		{"RaftWal", monstera.RaftStoreRaftWal},
+	}
+}
+
 func coreCases() []coreCase {
 	return []coreCase{
 		{

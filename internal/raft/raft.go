@@ -15,7 +15,6 @@ import (
 	hraft "github.com/hashicorp/raft"
 
 	"github.com/evrblk/monstera/internal/raft/raftpb"
-	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport"
 )
 
@@ -87,14 +86,15 @@ type snapshotSession struct {
 	deadline time.Time
 }
 
-// Raft wraps the HashiCorp Raft implementation with a Badger store backend.
+// Raft wraps the HashiCorp Raft implementation. Its log and stable state live in a
+// ReplicaStore.
 type Raft struct {
 	hraft *hraft.Raft
 	fsm   *fsmAdapter
 	// leaderCommit is what leaders have told this replica about their commit
 	// index; see CaughtUp.
 	leaderCommit leaderCommit
-	hstore       *HraftBadgerStore
+	store        ReplicaStore
 	hfss         *hraft.FileSnapshotStore
 	transport    *RaftTransport
 
@@ -233,8 +233,29 @@ var ErrLogEntryNotFound = errors.New("log entry not found")
 // entries truncated by log compaction return ErrLogEntryNotFound, in which
 // case the seeder restarts from a fresh snapshot.
 func (r *Raft) GetLogEntry(index uint64) (LogEntry, error) {
+	return getLogEntry(r.store.Log, index)
+}
+
+// getLogEntry reads one entry from a log store, reporting an index outside the
+// log's current bounds as ErrLogEntryNotFound. The bounds are checked here
+// because not every log store refuses to read below the first index after a
+// compaction: raft-wal can still serve an entry from a segment that holds live
+// entries as well, and hashicorp/raft itself never asks for such an index.
+func getLogEntry(logs hraft.LogStore, index uint64) (LogEntry, error) {
+	first, err := logs.FirstIndex()
+	if err != nil {
+		return LogEntry{}, err
+	}
+	last, err := logs.LastIndex()
+	if err != nil {
+		return LogEntry{}, err
+	}
+	if first == 0 || index < first || index > last {
+		return LogEntry{}, ErrLogEntryNotFound
+	}
+
 	var l hraft.Log
-	if err := r.hstore.GetLog(index, &l); err != nil {
+	if err := logs.GetLog(index, &l); err != nil {
 		if errors.Is(err, hraft.ErrLogNotFound) {
 			return LogEntry{}, ErrLogEntryNotFound
 		}
@@ -252,7 +273,7 @@ func (r *Raft) LeadershipTransfer() error {
 }
 
 func (r *Raft) IsBootstrapped() bool {
-	ok, err := hraft.HasExistingState(r.hstore, r.hstore, r.hfss)
+	ok, err := hraft.HasExistingState(r.store.Log, r.store.Stable, r.hfss)
 	if err != nil {
 		panic(err)
 	}
@@ -814,14 +835,8 @@ func newFileSnapshotStore(baseDir string, replicaId string) *hraft.FileSnapshotS
 	return hfss
 }
 
-// NewRaft creates a Raft replica. nodeId is the id of the node hosting this
-// replica; it doubles as the Raft transport address (peers are addressed by
-// node id, see AddVoter) and labels this replica's metrics.
-func NewRaft(baseDir string, nodeId string, applicationName string, shardId string, replicaId string, core AppCore, trans transport.DataPlane, raftStore *store.BadgerStore, restoreSnapshotOnStart bool, updateTimeout time.Duration, snapshotSessionTimeout time.Duration) *Raft {
-	if snapshotSessionTimeout <= 0 {
-		snapshotSessionTimeout = defaultSnapshotSessionTimeout
-	}
-
+// newConfig returns the hashicorp/raft configuration of a replica.
+func newConfig(replicaId string, restoreSnapshotOnStart bool, timeouts Timeouts) *hraft.Config {
 	cfg := hraft.DefaultConfig()
 	cfg.LocalID = hraft.ServerID(replicaId)
 	cfg.Logger = hclog.New(&hclog.LoggerOptions{
@@ -832,10 +847,23 @@ func NewRaft(baseDir string, nodeId string, applicationName string, shardId stri
 	}) // TODO: pass logger
 	cfg.NoSnapshotRestoreOnStart = !restoreSnapshotOnStart
 	cfg.NoLegacyTelemetry = true
-	cfg.ElectionTimeout = 2 * time.Second
-	cfg.HeartbeatTimeout = 2 * time.Second
+	timeouts.WithDefaults().apply(cfg)
+	return cfg
+}
 
-	hstore := NewHraftBadgerStore(raftStore, []byte(replicaId), &protoLogCodec{})
+// NewRaft creates a Raft replica. nodeId is the id of the node hosting this
+// replica; it doubles as the Raft transport address (peers are addressed by
+// node id, see AddVoter) and labels this replica's metrics. raftStore is the
+// replica's durable log and stable state, as handed out by Stores.ForReplica.
+// Zero fields of timeouts mean their defaults; Timeouts.Validate reports values
+// hashicorp/raft rejects (NewRaft panics on them).
+func NewRaft(baseDir string, nodeId string, applicationName string, shardId string, replicaId string, core AppCore, trans transport.DataPlane, raftStore ReplicaStore, restoreSnapshotOnStart bool, updateTimeout time.Duration, snapshotSessionTimeout time.Duration, timeouts Timeouts) *Raft {
+	if snapshotSessionTimeout <= 0 {
+		snapshotSessionTimeout = defaultSnapshotSessionTimeout
+	}
+
+	cfg := newConfig(replicaId, restoreSnapshotOnStart, timeouts)
+
 	hfss := newFileSnapshotStore(baseDir, replicaId)
 
 	transport := NewRaftTransport(nodeId, trans)
@@ -845,7 +873,7 @@ func NewRaft(baseDir string, nodeId string, applicationName string, shardId stri
 	// Time the cold start: hraft.NewRaft opens the stores, restores the latest
 	// snapshot into the FSM and scans the log before returning.
 	startupStart := time.Now()
-	r, err := hraft.NewRaft(cfg, fsm, hstore, hstore, hfss, transport)
+	r, err := hraft.NewRaft(cfg, fsm, raftStore.Log, raftStore.Stable, hfss, transport)
 	if err != nil {
 		panic(err)
 	}
@@ -854,7 +882,7 @@ func NewRaft(baseDir string, nodeId string, applicationName string, shardId stri
 	return &Raft{
 		hraft:                  r,
 		fsm:                    fsm,
-		hstore:                 hstore,
+		store:                  raftStore,
 		hfss:                   hfss,
 		transport:              transport,
 		nodeId:                 nodeId,

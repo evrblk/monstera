@@ -62,29 +62,37 @@ func TestDataDirLayout(t *testing.T) {
 }
 
 // TestDataDirLayoutPerReplicaRaftStores checks that with a Raft store per
-// replica, raft/ holds one Badger directory named after each replica rather than
-// a single shared Badger store.
+// replica, raft/ holds one directory named after each replica rather than a
+// single shared Badger store: a Badger database (BadgerPerReplica) or a raft-wal
+// log (RaftWal).
 func TestDataDirLayoutPerReplicaRaftStores(t *testing.T) {
-	config := testutils.SingleShardLocalConfig(t, 3, 3)
-	baseDir := t.TempDir()
-	trans := local.NewLocalTransport()
-	t.Cleanup(func() { _ = trans.Close() })
+	for kind, marker := range map[monstera.RaftStoreType]string{
+		monstera.RaftStoreBadgerPerReplica: "MANIFEST",
+		monstera.RaftStoreRaftWal:          "wal-meta.db",
+	} {
+		t.Run(kind.String(), func(t *testing.T) {
+			config := testutils.SingleShardLocalConfig(t, 3, 3)
+			baseDir := t.TempDir()
+			trans := local.NewLocalTransport()
+			t.Cleanup(func() { _ = trans.Close() })
 
-	nodeConfig := monstera.DefaultMonsteraNodeConfig
-	nodeConfig.UsePerReplicaRaftStores = true
-	node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
-	t.Cleanup(node.Stop)
+			nodeConfig := monstera.DefaultMonsteraNodeConfig
+			nodeConfig.RaftStore = kind
+			node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
+			t.Cleanup(node.Stop)
 
-	replicaId := replicaOnNode(t, config, "node_1")
+			replicaId := replicaOnNode(t, config, "node_1")
 
-	requireDir(t, filepath.Join(baseDir, "raft", replicaId))
-	requireFile(t, filepath.Join(baseDir, "raft", replicaId, "MANIFEST"))
-	require.NoFileExists(t, filepath.Join(baseDir, "raft", "MANIFEST"))
+			requireDir(t, filepath.Join(baseDir, "raft", replicaId))
+			requireFile(t, filepath.Join(baseDir, "raft", replicaId, marker))
+			require.NoFileExists(t, filepath.Join(baseDir, "raft", "MANIFEST"))
 
-	entries, err := os.ReadDir(filepath.Join(baseDir, "raft"))
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	require.Equal(t, replicaId, entries[0].Name())
+			entries, err := os.ReadDir(filepath.Join(baseDir, "raft"))
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			require.Equal(t, replicaId, entries[0].Name())
+		})
+	}
 }
 
 // TestRaftStoreLayoutMismatchRefusesToStart checks that a node does not come up
@@ -93,36 +101,44 @@ func TestDataDirLayoutPerReplicaRaftStores(t *testing.T) {
 func TestRaftStoreLayoutMismatchRefusesToStart(t *testing.T) {
 	config := testutils.SingleShardLocalConfig(t, 3, 3)
 
-	for _, tc := range []struct {
-		name                string
-		firstPerReplica     bool
-		wantErrorContaining string
-	}{
-		{name: "shared then per replica", firstPerReplica: false, wantErrorContaining: "shared raft store"},
-		{name: "per replica then shared", firstPerReplica: true, wantErrorContaining: "per-replica raft stores"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			baseDir := t.TempDir()
-			trans := local.NewLocalTransport()
-			t.Cleanup(func() { _ = trans.Close() })
+	kinds := []monstera.RaftStoreType{monstera.RaftStoreBadgerPerNode, monstera.RaftStoreBadgerPerReplica, monstera.RaftStoreRaftWal}
+	for _, first := range kinds {
+		for _, second := range kinds {
+			if first == second {
+				continue
+			}
+			t.Run(first.String()+" then "+second.String(), func(t *testing.T) {
+				baseDir := t.TempDir()
+				trans := local.NewLocalTransport()
+				t.Cleanup(func() { _ = trans.Close() })
 
-			nodeConfig := monstera.DefaultMonsteraNodeConfig
-			nodeConfig.UsePerReplicaRaftStores = tc.firstPerReplica
-			node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
-			node.Stop()
+				nodeConfig := monstera.DefaultMonsteraNodeConfig
+				nodeConfig.RaftStore = first
+				node := testutils.StartLocalNodeWith(t, baseDir, "node_1", config, trans, nodeConfig, testcore.NopDescriptors())
+				node.Stop()
 
-			nodeConfig.UsePerReplicaRaftStores = !tc.firstPerReplica
-			_, err := monstera.NewNode(baseDir, testcore.NopDescriptors(), nodeConfig, trans)
-			require.ErrorContains(t, err, tc.wantErrorContaining)
+				nodeConfig.RaftStore = second
+				_, err := monstera.NewNode(baseDir, testcore.NopDescriptors(), nodeConfig, trans)
+				require.ErrorContains(t, err, "holds "+first.String())
+				require.ErrorContains(t, err, second.String()+" is configured")
+			})
+		}
+	}
+}
+
+// TestRaftStoresSurviveRestart checks, for every store type, that every
+// replica's Raft log is found again after a restart: a persisted core must not
+// see replayed updates twice, and the cluster must keep committing on top of the
+// old log.
+func TestRaftStoresSurviveRestart(t *testing.T) {
+	for _, kind := range []monstera.RaftStoreType{monstera.RaftStoreBadgerPerNode, monstera.RaftStoreBadgerPerReplica, monstera.RaftStoreRaftWal} {
+		t.Run(kind.String(), func(t *testing.T) {
+			testRaftStoreSurvivesRestart(t, kind)
 		})
 	}
 }
 
-// TestPerReplicaRaftStoresSurviveRestart checks that every replica's Raft log
-// is found again in its own store after a restart: a persisted core must not see
-// replayed updates twice, and the cluster must keep committing on top of the old
-// log.
-func TestPerReplicaRaftStoresSurviveRestart(t *testing.T) {
+func testRaftStoreSurvivesRestart(t *testing.T, kind monstera.RaftStoreType) {
 	const updatesBeforeRestart = 10
 
 	coreDirs := map[string]string{}
@@ -134,7 +150,7 @@ func TestPerReplicaRaftStoresSurviveRestart(t *testing.T) {
 		require.NoError(t, err)
 		return testcore.CounterDescriptors(s), s.Close
 	})
-	c.nodeConfig.UsePerReplicaRaftStores = true
+	c.nodeConfig.RaftStore = kind
 
 	c.start()
 	for i := 1; i <= updatesBeforeRestart; i++ {
@@ -143,8 +159,10 @@ func TestPerReplicaRaftStoresSurviveRestart(t *testing.T) {
 	c.requireCounters(updatesBeforeRestart, "replicas did not converge before the restart")
 	c.stop()
 
-	for _, id := range c.nodeIds {
-		requireDir(t, filepath.Join(c.baseDirs[id], "raft", replicaOnNode(t, c.config, id)))
+	if kind != monstera.RaftStoreBadgerPerNode {
+		for _, id := range c.nodeIds {
+			requireDir(t, filepath.Join(c.baseDirs[id], "raft", replicaOnNode(t, c.config, id)))
+		}
 	}
 
 	c.start()

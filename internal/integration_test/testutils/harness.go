@@ -24,7 +24,7 @@ import (
 // store — the standard configuration for integration tests.
 func InMemoryNodeConfig() monstera.NodeConfig {
 	nodeConfig := monstera.DefaultMonsteraNodeConfig
-	nodeConfig.UseInMemoryRaftStore = true
+	nodeConfig.RaftStore = monstera.RaftStoreInMemory
 	return nodeConfig
 }
 
@@ -159,7 +159,9 @@ func PushConfig(t *testing.T, admin *grpc.AdminClient, addrs []string, cfg *clus
 func StartLocalNode(t *testing.T, baseDir, nodeId string, config *cluster.Config, trans *local.LocalTransport, inMemory bool) *monstera.Node {
 	t.Helper()
 	nodeConfig := monstera.DefaultMonsteraNodeConfig
-	nodeConfig.UseInMemoryRaftStore = inMemory
+	if inMemory {
+		nodeConfig.RaftStore = monstera.RaftStoreInMemory
+	}
 	return StartLocalNodeWith(t, baseDir, nodeId, config, trans, nodeConfig, testcore.NopDescriptors())
 }
 

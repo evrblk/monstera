@@ -96,9 +96,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 - `control/` — declarative reconfiguration sequences (see below): `sequence.go` (types + JSON
   load/save), `planner.go` (`PlanAddNode`, `PlanSetNodeZone`, `PlanMoveShard`, `PlanSplitShard`),
   `fold.go` (re-derive per-step configs from pinned base), `executor.go`, `gates.go`.
-- `store/badger.go` — `BadgerStore`: one shared per node (default) or one per replica
-  (`NodeConfig.UsePerReplicaRaftStores`). `BatchUpdate` = WriteBatch+Flush.
-  `NewBadgerStore(DefaultOptions(dir).WithSyncWrites(bool))`.
+- `store/badger.go` — `BadgerStore` (the Badger wrapper used by cores and by the Badger Raft store types).
+  `BatchUpdate` = WriteBatch+Flush. `NewBadgerStore(DefaultOptions(dir).WithSyncWrites(bool))`.
 - `internal/raft/` — `raft.go` (Raft wrapper: Apply timeout, leader lookup (`GetRaftLeader`,
   `WaitForNewLeader`), `GetRaftStats() RaftStats` (term/log/commit/applied indexes, LastContact),
   `leadership.go` (`CurrentTerm`, `LeadershipSignal`, `Barrier(ctx, …)` with its own bounded wait,
@@ -107,12 +106,32 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   enqueueing, never the commit; exported sentinel errors so nobody imports hashicorp types),
   membership (`Bootstrap/AddVoter/RemoveServer/GetConfiguration`), snapshot install streaming via
   `snapshotSession` + `io.Pipe`), `store.go` (`HraftBadgerStore` implements hraft `LogStore`+`StableStore`
-  over its store, keyed by `[]byte(replicaId)` prefix in both layouts; caches first/last index),
-  `stores.go` (`Stores`: owns the node's raft Badger stores — shared, or `raft/<replicaId>/` per
-  replica; `ForReplica` is idempotent so a dormant replica's `Seeder` and the Raft promoting it get
-  the same store; `Drop` deletes the prefix, or closes + removes the dir; `OpenStores` refuses a
-  `raft/` dir holding the other layout since replicas would start with empty logs), `transport.go`
-  (adapts `transport.DataPlane` → hraft transport; AppendEntries pipeline with inflight cap 20),
+  over its store, keyed by `[]byte(replicaId)` prefix in both Badger layouts; caches first/last index),
+  `stores.go` (`StoreType` = `NodeConfig.RaftStore`: `StoreBadgerPerNode` (zero value, default: one Badger in
+  `raft/`), `StoreBadgerPerReplica` (a Badger per replica in `raft/<replicaId>/`), `StoreInMemory` (the in-memory
+  Badger of `StoreBadgerPerNode`, nothing on disk, tests/debug only), `StoreRaftWal` (a
+  hashicorp/raft-wal per replica in `raft/<replicaId>/`, 4 MiB segments, fronted by an hraft `LogCache` of 64
+  entries: a WAL read is a `pread` and hraft reads entries for every AppendEntries it builds; no in-memory
+  mode). `Stores` hands out one `ReplicaStore{Log, Stable}` per replica, cached, so the dormant replica's
+  `Seeder`, its `CutoffMarker` and the Raft promoting it share one instance (a WAL cannot be opened twice); hraft is
+  handed `Log` and `Stable` as they are so `MonotonicLogStore` (raft-wal) is seen. `Drop` deletes the prefix, or
+  closes + removes the dir; `OpenStores` refuses a `raft/` dir holding another type's state since replicas would
+  start with empty logs. raft-wal differences handled: `GetUint64` of a missing key returns 0 with no error,
+  `GetLog` below `FirstIndex` can still return data after a head truncation (so `getLogEntry` checks bounds), no
+  log gaps and no rewriting an index (the seeder enforces contiguity and `Seeder.AppendEntries` skips indexes it
+  already holds, which keeps re-appends idempotent), `wal.Open` needs the dir to exist and leaks its locked
+  BoltDB meta file when it fails (so `openWal` owns the `metadb.BoltMetaDB` and closes it, else a retry blocks for
+  ever under `Node.mu`), and v0.5.0 cannot append after a power loss during a segment seal: its `recoverTail`
+  keeps a stale index offset after rewinding a torn seal, and `wal.Open` never completes the rotation of a
+  recovered sealed tail. Power-loss tests: `internal/integration_test/powerlossfs` (a raft-wal `types.VFS` that
+  models what a power loss keeps: synced bytes always, a file's creation only after its first sync, unsynced bytes
+  dropped/prefix/torn per 512-byte sector), `SetWalTestHook` (the seam that swaps a replica's WAL file system),
+  `internal/raft/wal_powerloss_test.go` (every file operation of a rotating, truncating workload, random points,
+  a lying-disk negative control, crash during first open) and `nodelifecycle/raft_wal_powerloss_test.go` (a
+  3-node cluster under write load; the in-memory core is rebuilt from the log, so it measures the log), `timeouts.go`
+  (`Timeouts{Election, Heartbeat, Commit}` = `NodeConfig.Raft*Timeout`, defaults 2s/2s/250ms, validated with
+  `hraft.ValidateConfig`; the leader lease is shortened to the heartbeat timeout when that is below 500ms),
+  `transport.go` (adapts `transport.DataPlane` → hraft transport; AppendEntries pipeline with inflight cap 20),
   `codec.go`/`pbconv.go`, `metrics.go` (Raft-layer Prometheus metrics + `Collectors()`).
   **Fully encapsulates `hashicorp/raft`:** nothing outside this package imports it. Cross-boundary types
   are monstera-owned (`RaftServer`, `SnapshotMetadata`, `RaftStats`, `RaftState`, `AppCore`/
@@ -144,7 +163,9 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
   message-id→channel correlation; `SetClusterConfig` drops conns/streams of removed nodes). `admin.go`:
   `AdminClient` (address-keyed pool, unary calls, no config). `server.go`: `GrpcServer` serves both
   planes; `RaftMessage` handler is the server side of the bidi stream. `pool.go`: generic
-  `GrpcClientPool[T]`.
+  `GrpcClientPool[T]`. The registered "proto" codec is a pooled `encoding.CodecV2` over the vtproto marshalers
+  (`vtproto.go`); keep it a CodecV2, the legacy `[]byte` interface costs an allocation per marshal and a copy
+  per unmarshal.
 - `transport/local/` — `LocalTransport` implements **both** planes in-memory over registered `*Node`s;
   admin "address" == nodeId.
 
@@ -153,8 +174,8 @@ Admin path: CLI / `control.Executor` → `transport.AdminPlane` (`transport/grpc
 - States: `INITIAL → {UNPROVISIONED | READY} → STOPPED`; `UNPROVISIONED → READY` via `Bootstrap`.
   `UNPROVISIONED` = started with no applied config; serves only admin Bootstrap + status.
 - On-disk layout (see `docs/directory-layout.md`): `config/node.json` (identity `{node_id, version}`),
-  `config/cluster.json` (applied config, atomically rewritten), `raft/` (one shared Badger for all
-  replicas' log+stable store, or `raft/<replicaId>/` Badgers with `UsePerReplicaRaftStores`),
+  `config/cluster.json` (applied config, atomically rewritten), `raft/` (log+stable store per
+  `NodeConfig.RaftStore`: one shared Badger, or `raft/<replicaId>/` Badgers or raft-wal logs),
   `snapshots/<replicaId>/`, `cores/` (convention).
 - `Bootstrap(ctx, nodeId, config)`: rejects a different nodeId once provisioned; same/empty id is a
   no-op success (does NOT downgrade applied config). Write order matters: `cluster.json` first, then
@@ -344,8 +365,14 @@ instead of letting a misplaced worker fail tick after tick). No leadership hand-
   `nodelifecycle/replay_test.go` (non-idempotent `testcore.CounterCore`, full-cluster restart, with and without a
   snapshot; `testcore.PowerLossCounterCore` over a disk that drops unsynced writes — and a negative control with
   the sync left out), `replica_replay_test.go` (floor, frozen replicas) and `splitter_resume_test.go`.
-- Raft log store **must be durable**: `WithSyncWrites(true)`. `internal/raft/stores.go` sets it for every raft store;
-  `store.DefaultOptions` defaults to `false` (footgun for any new raft-store caller).
+- Raft log store **must be durable**: `WithSyncWrites(true)`. `internal/raft/stores.go` sets it for every Badger raft
+  store (raft-wal syncs every append itself); `store.DefaultOptions` defaults to `false` (footgun for any new
+  raft-store caller). Badger's `writeToLSM` syncs the WAL once per request on one goroutine, so with
+  `StoreBadgerPerNode` the appends of all replicas of a node are synced one after another.
+- Raft timers are `NodeConfig.Raft{Election,Heartbeat,Commit}Timeout`. `CommitTimeout` (default 250ms; hraft's own is 50ms) is the
+  period of the no-op AppendEntries every leader sends every follower that only propagates the commit index: it
+  dominates idle CPU (~4k RPC/s in a 120-shard cluster at 50ms), and bounds follower-read staleness (2x it) — heartbeats do
+  not carry the commit index. Idle CPU is almost entirely message count: ~99% is gRPC I/O and thread wakeups.
 - Config `Version` is the cluster-wide monotonic clock: providers adopt highest, transitions must
   increase it, executor convergence and drift checks compare it.
 

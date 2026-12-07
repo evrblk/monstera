@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/evrblk/monstera"
 	"github.com/evrblk/monstera/cluster"
 	"github.com/evrblk/monstera/control"
 	"github.com/evrblk/monstera/internal/integration_test/testutils"
@@ -27,14 +28,16 @@ import (
 //   - Guaranteed consistency: every acknowledged write — before, during and
 //     after the cutoff — is served correctly by the children afterwards.
 func TestSplitShardSequenceLiveCutover(t *testing.T) {
-	for _, cc := range coreCases() {
-		t.Run(cc.name, func(t *testing.T) {
-			runLiveCutover(t, cc)
-		})
+	for _, rs := range raftStoreCases() {
+		for _, cc := range coreCases() {
+			t.Run(rs.name+"/"+cc.name, func(t *testing.T) {
+				runLiveCutover(t, cc, rs.kind)
+			})
+		}
 	}
 }
 
-func runLiveCutover(t *testing.T, cc coreCase) {
+func runLiveCutover(t *testing.T, cc coreCase, raftStore monstera.RaftStoreType) {
 	var addrs [3]string
 	copy(addrs[:], testutils.FreeAddrs(t, 3))
 
@@ -55,8 +58,13 @@ func runLiveCutover(t *testing.T, cc coreCase) {
 	base := splitTestConfig(addrs, 1) // single full-range active shard
 	require.NoError(t, base.Validate())
 
+	nodeConfig := testutils.InMemoryNodeConfig()
+	if raftStore == monstera.RaftStoreRaftWal {
+		// raft-wal has no in-memory mode.
+		nodeConfig.RaftStore = raftStore
+	}
 	for i := range ids {
-		cl.StartNodeAt(t, dirs[i], testutils.InMemoryNodeConfig(), addrs[i], cc.newDescriptors(stores.get(i)))
+		cl.StartNodeAt(t, dirs[i], nodeConfig, addrs[i], cc.newDescriptors(stores.get(i)))
 	}
 	testutils.BootstrapNodes(t, admin, addrs[:], ids, base)
 	testutils.RequireLeader(t, admin, addrs[:], parentReplicaIds())

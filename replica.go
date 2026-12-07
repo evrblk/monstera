@@ -18,7 +18,6 @@ import (
 	"github.com/evrblk/monstera/internal/replication"
 	"github.com/evrblk/monstera/internal/replication/replicationpb"
 	"github.com/evrblk/monstera/internal/shardworker"
-	"github.com/evrblk/monstera/store"
 	"github.com/evrblk/monstera/transport"
 )
 
@@ -363,7 +362,7 @@ func (r *replica) GetShardId() string {
 // shard is the shard's entry in the applied config, and coreName the name of
 // the core implementation serving it; both identify the replica's workers.
 func newReplica(baseDir string, applicationName string, shardId string, replicaId string,
-	nodeId string, core ApplicationCore, trans transport.DataPlane, raftStore *store.BadgerStore, restoreSnapshotOnStart bool, updateTimeout time.Duration, snapshotSessionTimeout time.Duration,
+	nodeId string, core ApplicationCore, trans transport.DataPlane, raftStore raft.ReplicaStore, restoreSnapshotOnStart bool, updateTimeout time.Duration, snapshotSessionTimeout time.Duration, raftTimeouts raft.Timeouts,
 	coreLogPolicy CoreLogPolicy, coreLogQueue *coreLogQueue, coreLogDest slog.Handler,
 	coreName string, shard *cluster.Shard, workerRt *shardworker.Runtime) (*replica, error) {
 	// Validate the worker registrations before anything runs: a bad one must not
@@ -378,7 +377,7 @@ func newReplica(baseDir string, applicationName string, shardId string, replicaI
 	// starts: a restarting replica may replay (or have already recorded) the
 	// split CUTOFF, and the frozen state must be in force from the very first
 	// apply.
-	cutoffMarker := raft.NewCutoffMarker(raftStore, replicaId)
+	cutoffMarker := raft.NewCutoffMarker(raftStore)
 	cutoffIndex, err := cutoffMarker.Get()
 	if err != nil {
 		panic(fmt.Errorf("reading cutoff marker for replica %s: %w", replicaId, err))
@@ -429,7 +428,7 @@ func newReplica(baseDir string, applicationName string, shardId string, replicaI
 	}
 	rep.setPhase(shard.State)
 
-	rep.raft = raft.NewRaft(baseDir, nodeId, applicationName, shardId, replicaId, adapter, trans, raftStore, restoreSnapshotOnStart, updateTimeout, snapshotSessionTimeout)
+	rep.raft = raft.NewRaft(baseDir, nodeId, applicationName, shardId, replicaId, adapter, trans, raftStore, restoreSnapshotOnStart, updateTimeout, snapshotSessionTimeout, raftTimeouts)
 
 	// raft and replayFloor can only be set after raft.NewRaft returns (the
 	// adapter is handed to it as the AppCore before the *raft.Raft it wraps

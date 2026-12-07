@@ -75,8 +75,7 @@ type Node struct {
 	trans transport.DataPlane
 
 	// raftStores hands out the stores that hold the Raft log entries and stable
-	// state of the replicas: one store shared by all replicas, or one per replica
-	// (see NodeConfig.UsePerReplicaRaftStores).
+	// state of the replicas, laid out as NodeConfig.RaftStore says.
 	raftStores *raft.Stores
 
 	nodeConfig NodeConfig
@@ -176,6 +175,48 @@ const (
 	defaultWorkerRestartBackoffMax    = 30 * time.Second
 )
 
+// RaftStoreType selects where and how a node keeps the Raft log and stable state
+// of its replicas (NodeConfig.RaftStore). The types are not interchangeable on
+// disk: a node refuses to start when its raft/ directory holds another one, since
+// its replicas would come up with empty logs.
+type RaftStoreType = raft.StoreType
+
+const (
+	// RaftStoreBadgerPerNode keeps the Raft state of all replicas of the node in a
+	// single Badger store in raft/, isolated by key prefix. It is the default.
+	//
+	// It uses the least memory and file handles. But Badger syncs the write-ahead
+	// log once per write request, one after another on a single goroutine, so the
+	// appends of all replicas on a node queue behind each other: a node's rate of
+	// Raft log appends is bounded by about one over the disk's sync latency, however
+	// many replicas it hosts.
+	RaftStoreBadgerPerNode = raft.StoreBadgerPerNode
+
+	// RaftStoreBadgerPerReplica gives every replica its own Badger store in
+	// raft/<replicaId>. Replicas no longer queue their syncs behind each other,
+	// share compaction or value log GC, and removing a replica is a directory
+	// delete, at the cost of a full Badger instance (memtables, block cache,
+	// background goroutines, on the order of 90 MiB of heap) per replica. That is
+	// only practical for a handful of replicas per node.
+	RaftStoreBadgerPerReplica = raft.StoreBadgerPerReplica
+
+	// RaftStoreRaftWal gives every replica its own hashicorp/raft-wal write-ahead
+	// log in raft/<replicaId>: segment files for the log, and a small BoltDB file
+	// for the stable store and segment bookkeeping. Every replica syncs
+	// independently, a log append costs about a fifth of the CPU of a Badger write,
+	// and an idle replica costs nothing. Each replica preallocates one 4 MiB
+	// segment on disk. The most recent log entries of a replica are also cached in
+	// memory. The README of raft-wal v0.5.0, the version Monstera uses, calls the
+	// library experimental; and see docs/raft-tuning.md for what it does not survive.
+	RaftStoreRaftWal = raft.StoreRaftWal
+
+	// RaftStoreInMemory is RaftStoreBadgerPerNode in memory: a single Badger store
+	// shared by all replicas of the node, in RAM, with nothing in raft/. Everything
+	// is lost when the node stops, so a restarted node comes back with empty Raft
+	// logs and cannot rejoin its shards. For tests and debugging only.
+	RaftStoreInMemory = raft.StoreInMemory
+)
+
 // NodeConfig holds tunable parameters for Node behavior.
 type NodeConfig struct {
 	// MaxHops bounds how many times a read/update may be forwarded between nodes
@@ -190,24 +231,43 @@ type NodeConfig struct {
 	// the timeout passed to Raft when applying a committed log entry.
 	MaxUpdateTimeout time.Duration
 
-	// UseInMemoryRaftStore set to `true` should be used only in unit tests or dev
-	// environment and is not recommended for production use, since in-memory Raft
-	// store is not durable.
-	UseInMemoryRaftStore bool
+	// RaftStore selects where and how the node keeps the Raft log and stable state
+	// of its replicas: RaftStoreBadgerPerNode (the zero value and the default),
+	// RaftStoreBadgerPerReplica, RaftStoreRaftWal, or RaftStoreInMemory (not
+	// durable, for tests and debugging). See their documentation for the
+	// trade-offs.
+	//
+	// The types are not interchangeable: a node refuses to start when raft/ holds
+	// the state of another one, since its replicas would come up with empty logs.
+	RaftStore RaftStoreType
 
-	// UsePerReplicaRaftStores set to `true` gives every replica its own Badger
-	// store for its Raft log and stable state, in the directory raft/<replicaId>
-	// of the node's data dir. The default (`false`) keeps the Raft state of all
-	// replicas in a single Badger store in raft/, isolated by key prefix.
+	// RaftElectionTimeout is how long a Raft follower waits without hearing from a
+	// leader before it starts an election (hashicorp/raft randomizes it up to
+	// twice). It must not be smaller than RaftHeartbeatTimeout. Together they
+	// bound how long a failover takes. Zero means the default, 2s.
+	RaftElectionTimeout time.Duration
+
+	// RaftHeartbeatTimeout is how long a Raft follower waits without contact from
+	// its leader before it considers the leader lost; the leader sends a heartbeat
+	// to each follower ten times as often. A leader that cannot reach a quorum
+	// steps down after about min(RaftHeartbeatTimeout, 500ms). Zero means the default,
+	// 2s.
+	RaftHeartbeatTimeout time.Duration
+
+	// RaftCommitTimeout is the interval at which a Raft leader with nothing to
+	// replicate still sends each follower an AppendEntries, only so that followers
+	// learn the leader's commit index (hashicorp/raft randomizes it up to twice).
+	// Every shard's leader does this to every follower, so it dominates the message
+	// rate of an idle cluster, and with it the CPU of an idle cluster: hashicorp/raft's
+	// own default of 50ms costs about twice the idle CPU of the 250ms default here.
 	//
-	// A single store keeps memory and file handle use low. Separate stores keep
-	// replicas from sharing compaction and value log GC, and make removing a
-	// replica a directory delete, at the cost of a full Badger instance
-	// (memtables, block cache, background goroutines) per replica.
-	//
-	// The two layouts are not interchangeable: a node refuses to start when raft/
-	// holds the other one, since its replicas would come up with empty logs.
-	UsePerReplicaRaftStores bool
+	// The price is staleness: after writes stop, a follower learns of the last ones
+	// up to twice RaftCommitTimeout late, so that is how stale a read allowed from
+	// followers (see Client.Read) can be: half a second by default. New writes are
+	// not delayed by it: replication is triggered immediately, not by this timer,
+	// and a read served by the leader is unaffected. Lower it if followers must
+	// serve fresher reads, at the cost of idle CPU. Zero means the default, 250ms.
+	RaftCommitTimeout time.Duration
 
 	// MembershipReconcileInterval is how often a node re-checks, for each shard it
 	// leads, that the Raft group membership matches the cluster config (adding or
@@ -296,8 +356,11 @@ var DefaultMonsteraNodeConfig = NodeConfig{
 	MaxReadTimeout:   defaultMaxReadTimeout,
 	MaxUpdateTimeout: defaultMaxUpdateTimeout,
 
-	UseInMemoryRaftStore:    false,
-	UsePerReplicaRaftStores: false,
+	RaftStore: RaftStoreBadgerPerNode,
+
+	RaftElectionTimeout:  raft.DefaultElectionTimeout,
+	RaftHeartbeatTimeout: raft.DefaultHeartbeatTimeout,
+	RaftCommitTimeout:    raft.DefaultCommitTimeout,
 
 	MembershipReconcileInterval: defaultMembershipReconcileInterval,
 	MetricsSampleInterval:       defaultMetricsSampleInterval,
@@ -340,6 +403,15 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.CoreLogPolicy == (CoreLogPolicy{}) {
 		c.CoreLogPolicy = DefaultCoreLogPolicy
 	}
+	if c.RaftElectionTimeout <= 0 {
+		c.RaftElectionTimeout = raft.DefaultElectionTimeout
+	}
+	if c.RaftHeartbeatTimeout <= 0 {
+		c.RaftHeartbeatTimeout = raft.DefaultHeartbeatTimeout
+	}
+	if c.RaftCommitTimeout <= 0 {
+		c.RaftCommitTimeout = raft.DefaultCommitTimeout
+	}
 	if c.WorkerPollInterval <= 0 {
 		c.WorkerPollInterval = defaultWorkerPollInterval
 	}
@@ -371,6 +443,27 @@ func (c NodeConfig) withDefaults() NodeConfig {
 		c.WorkerRestartBackoffMax = c.WorkerRestartBackoffMin
 	}
 	return c
+}
+
+// raftTimeouts returns the Raft timers of this config.
+func (c NodeConfig) raftTimeouts() raft.Timeouts {
+	return raft.Timeouts{
+		Election:  c.RaftElectionTimeout,
+		Heartbeat: c.RaftHeartbeatTimeout,
+		Commit:    c.RaftCommitTimeout,
+	}
+}
+
+// validate reports a config that cannot run: values the Raft library rejects, or
+// a Raft store type that does not exist. It expects defaults to be applied.
+func (c NodeConfig) validate() error {
+	if !c.RaftStore.Valid() {
+		return fmt.Errorf("RaftStore: unknown type %v", c.RaftStore)
+	}
+	if err := c.raftTimeouts().Validate(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // newWorkerRuntime builds the environment shared by the worker supervisors of
@@ -1457,7 +1550,7 @@ func (n *Node) reconcileReplicasLocked() error {
 			delete(n.dormant, id)
 			n.logger.Printf("Promoting seeded replica %s (shard %s)", id, p.shard.Id)
 		}
-		rep, err := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, p.app.Implementation, p.shard, n.workerRt)
+		rep, err := newReplica(n.baseDir, p.app.Name, p.shard.Id, id, n.nodeId, applicationCore, n.trans, raftStore, coreDescriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.raftTimeouts(), n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, p.app.Implementation, p.shard, n.workerRt)
 		if err != nil {
 			applicationCore.Close()
 			return fmt.Errorf("replica %s (shard %s): %w", id, p.shard.Id, err)
@@ -1672,7 +1765,7 @@ func (n *Node) promoteSeededChildren(childReplicaIds []string) error {
 		// The Seeder must be discarded before the live Raft is constructed.
 		delete(n.dormant, id)
 
-		rep, err := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, implementation, shard, n.workerRt)
+		rep, err := newReplica(n.baseDir, d.applicationName, d.shardId, id, n.nodeId, core, n.trans, raftStore, descriptor.CoreType.RestoreSnapshotOnStart(), n.nodeConfig.MaxUpdateTimeout, n.nodeConfig.SnapshotSessionTimeout, n.nodeConfig.raftTimeouts(), n.nodeConfig.CoreLogPolicy, n.coreLogQueue, n.coreLogDest, implementation, shard, n.workerRt)
 		if err != nil {
 			core.Close()
 			return fmt.Errorf("promoting replica %s: %w", id, err)
@@ -1960,15 +2053,17 @@ func isUnavailableError(err error) bool {
 // node loads its applied cluster config (config/cluster.json) and runs as that node.
 // When it is absent the node comes up UNPROVISIONED and serves only Bootstrap, which
 // assigns its identity and installs the initial config. It sets up the Raft
-// stores (durable on disk, or in-memory when NodeConfig.UseInMemoryRaftStore is set):
-// the shared store is opened here, per-replica stores (NodeConfig.UsePerReplicaRaftStores)
-// when each replica is created.
+// stores (NodeConfig.RaftStore; durable on disk except RaftStoreInMemory): a
+// per-node store is opened here, per-replica ones when each replica is created.
 // Call Start to load replicas and begin serving.
 //
 // Non-positive nodeConfig fields are replaced by their defaults, so a hand-built
 // NodeConfig never has to set every knob.
 func NewNode(baseDir string, coreDescriptors ApplicationCoreDescriptors, nodeConfig NodeConfig, trans transport.DataPlane) (*Node, error) {
 	nodeConfig = nodeConfig.withDefaults()
+	if err := nodeConfig.validate(); err != nil {
+		return nil, fmt.Errorf("invalid node config: %w", err)
+	}
 
 	for name, d := range coreDescriptors {
 		switch d.CoreType {
@@ -1978,7 +2073,7 @@ func NewNode(baseDir string, coreDescriptors ApplicationCoreDescriptors, nodeCon
 		}
 	}
 
-	raftStores, err := raft.OpenStores(filepath.Join(baseDir, "raft"), nodeConfig.UsePerReplicaRaftStores, nodeConfig.UseInMemoryRaftStore)
+	raftStores, err := raft.OpenStores(filepath.Join(baseDir, "raft"), nodeConfig.RaftStore)
 	if err != nil {
 		return nil, err
 	}

@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/evrblk/monstera/store"
 )
 
 // TestSeederClonesRaftGroup clones a raft group locally through the seeding
@@ -25,15 +23,14 @@ import (
 // (K, M], finalize, then construct a regular Raft over the seeded state — no
 // Bootstrap — and verify it elects itself (membership from the base snapshot
 // metadata) and reaches the exact source FSM state.
-func TestSeederClonesRaftGroup(t *testing.T) {
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+func TestSeederClonesRaftGroup(t *testing.T) { forEachStoreType(t, testSeederClonesRaftGroup) }
+
+func testSeederClonesRaftGroup(t *testing.T, stores *Stores) {
 	baseDir := t.TempDir()
 
 	// Source replica: single-voter group with a kv FSM.
 	srcCore := newKvAppCore()
-	src := NewRaft(baseDir, "node_1", "Core", "s1", "src", srcCore, &nopTransport{}, raftStore, true, 5*time.Second, 30*time.Second)
+	src := NewRaft(baseDir, "node_1", "Core", "s1", "src", srcCore, &nopTransport{}, stores.replica(t, "src"), true, 5*time.Second, 30*time.Second, Timeouts{})
 	t.Cleanup(func() { _ = src.Close() })
 	require.NoError(t, src.Bootstrap([]RaftServer{{ReplicaId: "src", NodeId: "node_1"}}))
 	require.Eventually(t, func() bool { return src.GetRaftState() == Leader },
@@ -65,7 +62,7 @@ func TestSeederClonesRaftGroup(t *testing.T) {
 
 	// Seed the clone: base snapshot (parent content, rewritten metadata with
 	// the clone's own single-voter membership) + the log tail (K, M].
-	seeder := NewSeeder(baseDir, "clone", raftStore)
+	seeder := NewSeeder(baseDir, "clone", stores.replica(t, "clone"))
 	require.NoError(t, seeder.SeedBaseSnapshot(k, []RaftServer{{ReplicaId: "clone", NodeId: "node_1"}}, bytes.NewReader(content)))
 	for i := k + 1; i <= m; i++ {
 		entry, err := src.GetLogEntry(i)
@@ -85,7 +82,7 @@ func TestSeederClonesRaftGroup(t *testing.T) {
 
 	// Promote in place: a regular Raft over the seeded stores. No Bootstrap.
 	cloneCore := newKvAppCore()
-	clone := NewRaft(baseDir, "node_1", "Core", "s1", "clone", cloneCore, &nopTransport{}, raftStore, true, 5*time.Second, 30*time.Second)
+	clone := NewRaft(baseDir, "node_1", "Core", "s1", "clone", cloneCore, &nopTransport{}, stores.replica(t, "clone"), true, 5*time.Second, 30*time.Second, Timeouts{})
 	require.Eventually(t, func() bool { return clone.GetRaftState() == Leader },
 		15*time.Second, 100*time.Millisecond, "seeded clone never became leader")
 
@@ -108,7 +105,7 @@ func TestSeederClonesRaftGroup(t *testing.T) {
 	// And survives a restart over the same durable state.
 	require.NoError(t, clone.Close())
 	cloneCore2 := newKvAppCore()
-	clone2 := NewRaft(baseDir, "node_1", "Core", "s1", "clone", cloneCore2, &nopTransport{}, raftStore, true, 5*time.Second, 30*time.Second)
+	clone2 := NewRaft(baseDir, "node_1", "Core", "s1", "clone", cloneCore2, &nopTransport{}, stores.replica(t, "clone"), true, 5*time.Second, 30*time.Second, Timeouts{})
 	t.Cleanup(func() { _ = clone2.Close() })
 	require.Eventually(t, func() bool { return clone2.GetRaftState() == Leader },
 		15*time.Second, 100*time.Millisecond, "restarted clone never became leader")
@@ -120,22 +117,21 @@ func TestSeederClonesRaftGroup(t *testing.T) {
 // metadata-only base snapshot at index M with an empty log. The promoted
 // replica must start with lastApplied = M, replay nothing into the FSM, and
 // accept new commands from M+1.
-func TestSeederMetadataOnlyBase(t *testing.T) {
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+func TestSeederMetadataOnlyBase(t *testing.T) { forEachStoreType(t, testSeederMetadataOnlyBase) }
+
+func testSeederMetadataOnlyBase(t *testing.T, stores *Stores) {
 	baseDir := t.TempDir()
 
 	const m = uint64(42)
 
-	seeder := NewSeeder(baseDir, "child", raftStore)
+	seeder := NewSeeder(baseDir, "child", stores.replica(t, "child"))
 	require.NoError(t, seeder.SeedBaseSnapshot(m, []RaftServer{{ReplicaId: "child", NodeId: "node_1"}}, nil))
 	require.NoError(t, seeder.Finalize())
 
 	core := newKvAppCore()
 	// restoreSnapshotOnStart=false: the persisted-core mode; the snapshot
 	// content (none) is never restored, only its metadata is read.
-	r := NewRaft(baseDir, "node_1", "Core", "s1", "child", core, &nopTransport{}, raftStore, false, 5*time.Second, 30*time.Second)
+	r := NewRaft(baseDir, "node_1", "Core", "s1", "child", core, &nopTransport{}, stores.replica(t, "child"), false, 5*time.Second, 30*time.Second, Timeouts{})
 	t.Cleanup(func() { _ = r.Close() })
 
 	require.Eventually(t, func() bool { return r.GetRaftState() == Leader },
@@ -148,7 +144,7 @@ func TestSeederMetadataOnlyBase(t *testing.T) {
 	require.EqualValues(t, 0, core.restoreCount(), "metadata-only snapshot content must never be restored")
 
 	// New commands land after M.
-	_, err = r.Update([]byte("set x 9"))
+	_, err := r.Update([]byte("set x 9"))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, core.applyCount())
 	require.Equal(t, "9", core.get("x"))
@@ -156,14 +152,15 @@ func TestSeederMetadataOnlyBase(t *testing.T) {
 }
 
 func TestSeederAppendEntriesContiguity(t *testing.T) {
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+	forEachStoreType(t, testSeederAppendEntriesContiguity)
+}
 
-	seeder := NewSeeder(t.TempDir(), "r1", raftStore)
+func testSeederAppendEntriesContiguity(t *testing.T, stores *Stores) {
+
+	seeder := NewSeeder(t.TempDir(), "r1", stores.replica(t, "r1"))
 
 	// Internal gap.
-	err = seeder.AppendEntries([]SeedEntry{{Index: 5, Data: []byte("a")}, {Index: 7, Data: []byte("b")}})
+	err := seeder.AppendEntries([]SeedEntry{{Index: 5, Data: []byte("a")}, {Index: 7, Data: []byte("b")}})
 	require.ErrorIs(t, err, ErrSeedGap)
 
 	// First batch can start anywhere (the caller aligns it with the base).
@@ -181,16 +178,28 @@ func TestSeederAppendEntriesContiguity(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 7, last)
 
+	// A batch that overlaps the seeded log's tail (a restarted splitter resending
+	// what it had written before a crash) adds only what is new.
+	require.NoError(t, seeder.AppendEntries([]SeedEntry{{Index: 6, Data: []byte("b")}, {Index: 7, Data: []byte("c")}, {Index: 8, Data: []byte("d")}}))
+	last, err = seeder.LastSeededIndex()
+	require.NoError(t, err)
+	require.EqualValues(t, 8, last)
+	e, err := getLogEntry(stores.replica(t, "r1").Log, 8)
+	require.NoError(t, err)
+	require.Equal(t, []byte("d"), e.Data)
+	e, err = getLogEntry(stores.replica(t, "r1").Log, 6)
+	require.NoError(t, err)
+	require.Equal(t, []byte("b"), e.Data, "an overlapping batch must not rewrite what is stored")
+
 	// Empty batch is a no-op.
 	require.NoError(t, seeder.AppendEntries(nil))
 }
 
-func TestSeederCatchUpIndex(t *testing.T) {
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+func TestSeederCatchUpIndex(t *testing.T) { forEachStoreType(t, testSeederCatchUpIndex) }
 
-	seeder := NewSeeder(t.TempDir(), "r1", raftStore)
+func testSeederCatchUpIndex(t *testing.T, stores *Stores) {
+
+	seeder := NewSeeder(t.TempDir(), "r1", stores.replica(t, "r1"))
 
 	v, err := seeder.CatchUpIndex()
 	require.NoError(t, err)
@@ -203,11 +212,12 @@ func TestSeederCatchUpIndex(t *testing.T) {
 }
 
 func TestSeederBaseSnapshotValidation(t *testing.T) {
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+	forEachStoreType(t, testSeederBaseSnapshotValidation)
+}
 
-	seeder := NewSeeder(t.TempDir(), "r1", raftStore)
+func testSeederBaseSnapshotValidation(t *testing.T, stores *Stores) {
+
+	seeder := NewSeeder(t.TempDir(), "r1", stores.replica(t, "r1"))
 	require.Error(t, seeder.SeedBaseSnapshot(0, []RaftServer{{ReplicaId: "r1", NodeId: "node_1"}}, nil))
 	require.Error(t, seeder.SeedBaseSnapshot(10, nil, nil))
 }

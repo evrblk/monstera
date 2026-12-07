@@ -3,10 +3,12 @@ package monstera
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/evrblk/monstera/cluster"
+	"github.com/evrblk/monstera/internal/raft"
 )
 
 // TestNodeGetClusterConfigReturnsClone verifies GetClusterConfig hands back an
@@ -34,26 +36,28 @@ func TestNodeGetClusterConfigReturnsClone(t *testing.T) {
 // panics time.NewTicker in the reconcile goroutine, MaxHops rejects every request
 // on its first hop, and the timeouts produce already-expired contexts.
 func TestNewNodeDefaultsNonPositiveConfig(t *testing.T) {
-	node, err := NewNode(t.TempDir(), ApplicationCoreDescriptors{}, NodeConfig{UseInMemoryRaftStore: true}, nil)
+	node, err := NewNode(t.TempDir(), ApplicationCoreDescriptors{}, NodeConfig{RaftStore: RaftStoreInMemory}, nil)
 	require.NoError(t, err)
 	defer node.raftStores.Close()
 
 	expected := DefaultMonsteraNodeConfig
-	expected.UseInMemoryRaftStore = true
+	expected.RaftStore = RaftStoreInMemory
 	require.Equal(t, expected, node.nodeConfig)
 }
 
 // TestNodeConfigWithDefaultsKeepsExplicitValues makes sure defaulting only fills
-// gaps and never overrides what the caller asked for. UseInMemoryRaftStore and
-// UsePerReplicaRaftStores are bools with no default: false is a meaningful choice,
-// not an unset field.
+// gaps and never overrides what the caller asked for. RaftStore has no default
+// to fill: its zero value is a real choice (RaftStoreBadgerPerNode), not an unset
+// field.
 func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 	cfg := NodeConfig{
 		MaxHops:                     1,
 		MaxReadTimeout:              2,
 		MaxUpdateTimeout:            3,
-		UseInMemoryRaftStore:        true,
-		UsePerReplicaRaftStores:     true,
+		RaftStore:                   RaftStoreRaftWal,
+		RaftElectionTimeout:         16,
+		RaftHeartbeatTimeout:        17,
+		RaftCommitTimeout:           18,
 		MembershipReconcileInterval: 4,
 		MetricsSampleInterval:       5,
 		SnapshotSessionTimeout:      6,
@@ -71,8 +75,104 @@ func TestNodeConfigWithDefaultsKeepsExplicitValues(t *testing.T) {
 	}
 	require.Equal(t, cfg, cfg.withDefaults())
 
-	require.False(t, NodeConfig{}.withDefaults().UseInMemoryRaftStore)
-	require.False(t, NodeConfig{}.withDefaults().UsePerReplicaRaftStores)
+	require.Equal(t, RaftStoreBadgerPerNode, NodeConfig{}.withDefaults().RaftStore)
+}
+
+// TestNodeConfigRaftTimeoutDefaults pins the defaults of the Raft timers: the 2s
+// election and heartbeat timeouts Monstera has always used, and a 250ms commit
+// timeout (five times hashicorp/raft's own 50ms).
+func TestNodeConfigRaftTimeoutDefaults(t *testing.T) {
+	cfg := NodeConfig{}.withDefaults()
+	require.Equal(t, 2*time.Second, cfg.RaftElectionTimeout)
+	require.Equal(t, 2*time.Second, cfg.RaftHeartbeatTimeout)
+	require.Equal(t, 250*time.Millisecond, cfg.RaftCommitTimeout)
+	require.Equal(t, raft.DefaultTimeouts(), cfg.raftTimeouts())
+	require.Equal(t, DefaultMonsteraNodeConfig.RaftElectionTimeout, cfg.RaftElectionTimeout)
+	require.Equal(t, DefaultMonsteraNodeConfig.RaftHeartbeatTimeout, cfg.RaftHeartbeatTimeout)
+	require.Equal(t, DefaultMonsteraNodeConfig.RaftCommitTimeout, cfg.RaftCommitTimeout)
+
+	// A non-positive value means the default, like every other duration knob.
+	cfg = NodeConfig{RaftCommitTimeout: -time.Second}.withDefaults()
+	require.Equal(t, 250*time.Millisecond, cfg.RaftCommitTimeout)
+
+	// hashicorp/raft's own 50ms is a legitimate setting.
+	cfg = NodeConfig{RaftCommitTimeout: 50 * time.Millisecond}.withDefaults()
+	require.Equal(t, 50*time.Millisecond, cfg.RaftCommitTimeout)
+
+	// Explicit values reach the Raft layer unchanged.
+	cfg = NodeConfig{RaftElectionTimeout: 6 * time.Second, RaftHeartbeatTimeout: 3 * time.Second, RaftCommitTimeout: 500 * time.Millisecond}.withDefaults()
+	require.Equal(t, raft.Timeouts{Election: 6 * time.Second, Heartbeat: 3 * time.Second, Commit: 500 * time.Millisecond}, cfg.raftTimeouts())
+}
+
+func TestNodeConfigValidate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg     NodeConfig
+		wantErr string
+	}{
+		"zero value":               {NodeConfig{}, ""},
+		"defaults":                 {DefaultMonsteraNodeConfig, ""},
+		"each store type: node":    {NodeConfig{RaftStore: RaftStoreBadgerPerNode}, ""},
+		"each store type: replica": {NodeConfig{RaftStore: RaftStoreBadgerPerReplica}, ""},
+		"each store type: wal":     {NodeConfig{RaftStore: RaftStoreRaftWal}, ""},
+		"in-memory":                {NodeConfig{RaftStore: RaftStoreInMemory}, ""},
+		"unknown store type":       {NodeConfig{RaftStore: RaftStoreType(42)}, "RaftStore"},
+		"slow commit":              {NodeConfig{RaftCommitTimeout: 5 * time.Second}, ""},
+		"election below heartbeat": {NodeConfig{RaftElectionTimeout: time.Second, RaftHeartbeatTimeout: 3 * time.Second}, "ElectionTimeout"},
+		"election below default":   {NodeConfig{RaftElectionTimeout: time.Second}, "ElectionTimeout"},
+		"heartbeat too low":        {NodeConfig{RaftElectionTimeout: time.Second, RaftHeartbeatTimeout: time.Millisecond}, "HeartbeatTimeout"},
+		"commit too low":           {NodeConfig{RaftCommitTimeout: time.Microsecond}, "CommitTimeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := tc.cfg.withDefaults().validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// A config that cannot run is refused when the node is created, not when its
+// first replica panics.
+func TestNewNodeRejectsInvalidConfig(t *testing.T) {
+	for name, cfg := range map[string]NodeConfig{
+		"election below heartbeat": {RaftStore: RaftStoreInMemory, RaftElectionTimeout: time.Second, RaftHeartbeatTimeout: 3 * time.Second},
+		"unknown store type":       {RaftStore: RaftStoreType(42)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node, err := NewNode(t.TempDir(), ApplicationCoreDescriptors{}, cfg, nil)
+			require.ErrorContains(t, err, "invalid node config")
+			require.Nil(t, node)
+		})
+	}
+}
+
+// Every store type can be brought up by a node, and a node refuses a dir that
+// holds another type's state.
+func TestNewNodeRaftStoreTypes(t *testing.T) {
+	for _, kind := range []RaftStoreType{RaftStoreBadgerPerNode, RaftStoreBadgerPerReplica, RaftStoreRaftWal, RaftStoreInMemory} {
+		t.Run(kind.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			node, err := NewNode(dir, ApplicationCoreDescriptors{}, NodeConfig{RaftStore: kind}, nil)
+			require.NoError(t, err)
+			rs, err := node.raftStores.ForReplica("r1")
+			require.NoError(t, err)
+			require.NotNil(t, rs.Log)
+			node.raftStores.Close()
+
+			if kind == RaftStoreInMemory {
+				// Nothing on disk to conflict with.
+				return
+			}
+			other := RaftStoreRaftWal
+			if kind == RaftStoreRaftWal {
+				other = RaftStoreBadgerPerNode
+			}
+			_, err = NewNode(dir, ApplicationCoreDescriptors{}, NodeConfig{RaftStore: other}, nil)
+			require.ErrorContains(t, err, "not interchangeable")
+		})
+	}
 }
 
 // TestNodeConfigWorkerStallTimeout pins the one worker knob whose zero and

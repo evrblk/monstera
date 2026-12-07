@@ -21,3 +21,4 @@ sections:
       - testing.md
       - single-node-mode.md
       - directory-layout.md
+      - raft-tuning.md

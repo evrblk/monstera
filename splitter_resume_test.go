@@ -14,7 +14,6 @@ import (
 	"github.com/evrblk/monstera/internal/raft"
 	"github.com/evrblk/monstera/internal/replication"
 	"github.com/evrblk/monstera/internal/replication/replicationpb"
-	"github.com/evrblk/monstera/store"
 )
 
 // fakeSplitParent serves a fixed parent log to the splitter.
@@ -94,10 +93,12 @@ func newSplitResumeFixture(t *testing.T, baseIndex, lastIndex uint64) *splitResu
 		owned:     map[string][]uint64{},
 	}
 
-	raftStore, err := store.NewBadgerInMemoryStore()
+	stores, err := raft.OpenStores("", raft.StoreInMemory)
 	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+	t.Cleanup(stores.Close)
 	for _, id := range []string{"c1", "c2"} {
+		raftStore, err := stores.ForReplica(id + "_r1")
+		require.NoError(t, err)
 		f.seeders[id] = raft.NewSeeder(t.TempDir(), id+"_r1", raftStore)
 		f.cores[id] = &seededCounterCore{}
 		require.NoError(t, f.seeders[id].SetCatchUpIndex(baseIndex))

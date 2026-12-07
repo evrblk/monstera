@@ -126,7 +126,10 @@ func (h *harness) descriptors() monstera.ApplicationCoreDescriptors {
 func (h *harness) startNode(id string) *monstera.Node {
 	h.t.Helper()
 	nc := h.nodeCfg
-	nc.UseInMemoryRaftStore = false
+	// A restarted node needs its Raft state back: never in memory.
+	if nc.RaftStore == monstera.RaftStoreInMemory {
+		nc.RaftStore = monstera.RaftStoreBadgerPerNode
+	}
 	node := testutils.StartLocalNodeWith(h.t, h.dirs[id], id, h.cfg, h.trans, nc, h.descriptors())
 	h.mu.Lock()
 	h.nodes[id] = node

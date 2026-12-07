@@ -22,17 +22,21 @@ import (
 // Raft group. Driven directly through Node.UpdateClusterConfig over the local
 // transport.
 func TestReconcileAddAndRemoveReplica(t *testing.T) {
-	t.Run("shared raft store", func(t *testing.T) {
-		testReconcileAddAndRemoveReplica(t, false)
+	t.Run("shared in-memory raft store", func(t *testing.T) {
+		testReconcileAddAndRemoveReplica(t, monstera.RaftStoreInMemory)
 	})
 	// With a Raft store per replica, creating a replica creates its store dir and
 	// removing the replica deletes it.
 	t.Run("raft store per replica", func(t *testing.T) {
-		testReconcileAddAndRemoveReplica(t, true)
+		testReconcileAddAndRemoveReplica(t, monstera.RaftStoreBadgerPerReplica)
+	})
+	t.Run("raft wal", func(t *testing.T) {
+		testReconcileAddAndRemoveReplica(t, monstera.RaftStoreRaftWal)
 	})
 }
 
-func testReconcileAddAndRemoveReplica(t *testing.T, perReplicaStores bool) {
+func testReconcileAddAndRemoveReplica(t *testing.T, raftStore monstera.RaftStoreType) {
+	perReplicaStores := raftStore == monstera.RaftStoreBadgerPerReplica || raftStore == monstera.RaftStoreRaftWal
 	// 4 nodes; one shard with 3 replicas on node_1/2/3. node_4 hosts nothing yet.
 	config := testutils.SingleShardLocalConfig(t, 4, 3)
 	shardId := config.Applications[0].Shards[0].Id
@@ -40,10 +44,9 @@ func testReconcileAddAndRemoveReplica(t *testing.T, perReplicaStores bool) {
 	trans := local.NewLocalTransport()
 	t.Cleanup(func() { _ = trans.Close() })
 
-	// The per-replica layout is checked on disk; the shared one stays in memory.
+	// The per-replica layouts are checked on disk; the shared one stays in memory.
 	nodeConfig := monstera.DefaultMonsteraNodeConfig
-	nodeConfig.UseInMemoryRaftStore = !perReplicaStores
-	nodeConfig.UsePerReplicaRaftStores = perReplicaStores
+	nodeConfig.RaftStore = raftStore
 
 	nodes := map[string]*monstera.Node{}
 	baseDirs := map[string]string{}

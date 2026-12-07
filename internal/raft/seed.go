@@ -6,8 +6,6 @@ import (
 	"io"
 
 	hraft "github.com/hashicorp/raft"
-
-	"github.com/evrblk/monstera/store"
 )
 
 // Shard-split seeding writes a DORMANT replica's durable Raft state — its
@@ -50,26 +48,27 @@ type SeedEntry struct {
 
 // Seeder writes the durable Raft state of one dormant replica. It must not
 // coexist with a live Raft for the same replica id: discard the Seeder before
-// constructing the Raft that promotes the replica (both cache log index
-// bounds, and only the writer's cache is maintained).
+// constructing the Raft that promotes the replica (hashicorp/raft reads the
+// log's bounds once, at startup, so entries written after that go unnoticed).
 //
 // Everything a Seeder writes is durable and resumable: after a crash,
 // LastSeededIndex/CatchUpIndex tell the caller where to resume, and repeating
 // a write (same base snapshot, same entries) is idempotent.
 type Seeder struct {
 	replicaId string
-	hstore    *HraftBadgerStore
+	store     ReplicaStore
 	hfss      *hraft.FileSnapshotStore
 }
 
 // NewSeeder opens the seeding-side view of a replica's durable Raft state:
-// the log/stable store under the replica-id prefix of the shared raft Badger,
-// and the file snapshot store under <baseDir>/snapshots/<replicaId> — the
-// exact stores a live Raft for this replica would use.
-func NewSeeder(baseDir string, replicaId string, raftStore *store.BadgerStore) *Seeder {
+// the replica's log/stable store (the one Stores.ForReplica hands out, shared
+// with the live Raft that later promotes the replica), and the file snapshot
+// store under <baseDir>/snapshots/<replicaId> — the exact stores a live Raft
+// for this replica would use.
+func NewSeeder(baseDir string, replicaId string, raftStore ReplicaStore) *Seeder {
 	return &Seeder{
 		replicaId: replicaId,
-		hstore:    NewHraftBadgerStore(raftStore, []byte(replicaId), &protoLogCodec{}),
+		store:     raftStore,
 		hfss:      newFileSnapshotStore(baseDir, replicaId),
 	}
 }
@@ -140,12 +139,23 @@ func (s *Seeder) AppendEntries(entries []SeedEntry) error {
 			return fmt.Errorf("%w: %d follows %d", ErrSeedGap, entries[i].Index, entries[i-1].Index)
 		}
 	}
-	last, err := s.hstore.LastIndex()
+	last, err := s.store.Log.LastIndex()
 	if err != nil {
 		return err
 	}
 	if last > 0 && entries[0].Index > last+1 {
 		return fmt.Errorf("%w: first entry %d, seeded log ends at %d", ErrSeedGap, entries[0].Index, last)
+	}
+
+	// Entries at or below the seeded log's end are already there, and identical
+	// (a retried batch, or a restarted splitter overlapping what it wrote before the
+	// crash). They are skipped rather than rewritten: a log store that only
+	// appends, such as raft-wal, refuses to store an index it already holds.
+	for len(entries) > 0 && entries[0].Index <= last {
+		entries = entries[1:]
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 
 	logs := make([]*hraft.Log, len(entries))
@@ -157,14 +167,14 @@ func (s *Seeder) AppendEntries(entries []SeedEntry) error {
 			Data:  e.Data,
 		}
 	}
-	return s.hstore.StoreLogs(logs)
+	return s.store.Log.StoreLogs(logs)
 }
 
 // LastSeededIndex returns the last log index written (0 if none). For
 // log-seeded (in-memory) children this is the seed progress; a restarted
 // splitter resumes from the next index.
 func (s *Seeder) LastSeededIndex() (uint64, error) {
-	return s.hstore.LastIndex()
+	return s.store.Log.LastIndex()
 }
 
 // LatestBaseIndex returns the index of the latest seeded base snapshot, or 0
@@ -188,18 +198,18 @@ func (s *Seeder) LatestBaseIndex() (uint64, error) {
 // by appends from that index would otherwise leave a gap in the log store's
 // index bookkeeping.
 func (s *Seeder) ResetLog() error {
-	first, err := s.hstore.FirstIndex()
+	first, err := s.store.Log.FirstIndex()
 	if err != nil {
 		return err
 	}
-	last, err := s.hstore.LastIndex()
+	last, err := s.store.Log.LastIndex()
 	if err != nil {
 		return err
 	}
 	if last == 0 {
 		return nil
 	}
-	return s.hstore.DeleteRange(first, last)
+	return s.store.Log.DeleteRange(first, last)
 }
 
 // keyCatchUpIndex is a monstera-owned stable-store key (distinct from the
@@ -220,24 +230,22 @@ var keyCutoffIndex = []byte("MonsteraCutoffIndex")
 // uses, so it may coexist with one (stable-store reads/writes do not touch
 // the log index cache).
 type CutoffMarker struct {
-	hstore *HraftBadgerStore
+	stable hraft.StableStore
 }
 
 // NewCutoffMarker opens the marker accessor for a replica.
-func NewCutoffMarker(raftStore *store.BadgerStore, replicaId string) *CutoffMarker {
-	return &CutoffMarker{
-		hstore: NewHraftBadgerStore(raftStore, []byte(replicaId), &protoLogCodec{}),
-	}
+func NewCutoffMarker(raftStore ReplicaStore) *CutoffMarker {
+	return &CutoffMarker{stable: raftStore.Stable}
 }
 
 // Set durably records the cutoff index. Idempotent.
 func (m *CutoffMarker) Set(index uint64) error {
-	return m.hstore.SetUint64(keyCutoffIndex, index)
+	return m.stable.SetUint64(keyCutoffIndex, index)
 }
 
 // Get returns the recorded cutoff index, 0 if the shard was never frozen.
 func (m *CutoffMarker) Get() (uint64, error) {
-	v, err := m.hstore.GetUint64(keyCutoffIndex)
+	v, err := m.stable.GetUint64(keyCutoffIndex)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return 0, nil
@@ -250,12 +258,12 @@ func (m *CutoffMarker) Get() (uint64, error) {
 // SetCatchUpIndex durably records that entries up to and including index have
 // been applied to the child core.
 func (s *Seeder) SetCatchUpIndex(index uint64) error {
-	return s.hstore.SetUint64(keyCatchUpIndex, index)
+	return s.store.Stable.SetUint64(keyCatchUpIndex, index)
 }
 
 // CatchUpIndex returns the recorded catch-up progress, 0 if none.
 func (s *Seeder) CatchUpIndex() (uint64, error) {
-	v, err := s.hstore.GetUint64(keyCatchUpIndex)
+	v, err := s.store.Stable.GetUint64(keyCatchUpIndex)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return 0, nil
@@ -270,7 +278,7 @@ func (s *Seeder) CatchUpIndex() (uint64, error) {
 // seeded" unambiguous). Idempotent; call once seeding is complete, before
 // constructing the live Raft.
 func (s *Seeder) Finalize() error {
-	return s.hstore.SetUint64(keyCurrentTerm, seedTerm)
+	return s.store.Stable.SetUint64(keyCurrentTerm, seedTerm)
 }
 
 // seedPeerEncoder satisfies the Transport parameter of SnapshotStore.Create.

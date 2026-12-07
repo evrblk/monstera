@@ -30,14 +30,16 @@ import (
 //     finalize and promote the children, the config flips, and every
 //     acknowledged write is served correctly by the children.
 func TestSplitSeedingNodeRestart(t *testing.T) {
-	for _, cc := range coreCases() {
-		t.Run(cc.name, func(t *testing.T) {
-			runSeedingNodeRestart(t, cc)
-		})
+	for _, rs := range raftStoreCases() {
+		for _, cc := range coreCases() {
+			t.Run(rs.name+"/"+cc.name, func(t *testing.T) {
+				runSeedingNodeRestart(t, cc, rs.kind)
+			})
+		}
 	}
 }
 
-func runSeedingNodeRestart(t *testing.T, cc coreCase) {
+func runSeedingNodeRestart(t *testing.T, cc coreCase, raftStore monstera.RaftStoreType) {
 	var addrs [3]string
 	copy(addrs[:], testutils.FreeAddrs(t, 3))
 
@@ -59,6 +61,7 @@ func runSeedingNodeRestart(t *testing.T, cc coreCase) {
 	// On-disk Raft stores: the restarted node must recover its Raft state and
 	// its durable seed progress from disk.
 	nodeConfig := monstera.DefaultMonsteraNodeConfig
+	nodeConfig.RaftStore = raftStore
 
 	v1 := splitTestConfig(addrs, 1)
 	require.NoError(t, v1.Validate())

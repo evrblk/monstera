@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/evrblk/monstera/cluster"
+	"github.com/evrblk/monstera/internal/raft"
 )
 
 // A worker registration the node cannot accept fails replica creation with an
@@ -22,7 +23,7 @@ func TestNewReplicaRejectsBadWorkerRegistrations(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			core := &coreWithWorkers{specs: specs}
-			rep, err := newReplica(t.TempDir(), "app", "s1", "r1", "n1", core, nil, nil, false, 0, 0,
+			rep, err := newReplica(t.TempDir(), "app", "s1", "r1", "n1", core, nil, raft.ReplicaStore{}, false, 0, 0, raft.Timeouts{},
 				CoreLogPolicy{}, nil, nil, "Core", &cluster.Shard{Id: "s1"}, nil)
 			require.Error(t, err)
 			require.Nil(t, rep)

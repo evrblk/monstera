@@ -108,7 +108,7 @@ func TestUpdateClusterConfigRestartsSplittersOnPersistFailure(t *testing.T) {
 		},
 	}
 
-	n, err := NewNode(t.TempDir(), descriptors, NodeConfig{UseInMemoryRaftStore: true}, errTransport{})
+	n, err := NewNode(t.TempDir(), descriptors, NodeConfig{RaftStore: RaftStoreInMemory}, errTransport{})
 	require.NoError(t, err)
 	t.Cleanup(n.Stop)
 

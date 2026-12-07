@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/evrblk/monstera/store"
 )
 
 // newTestRaft starts a single-replica Raft group over core. When bootstrap is
@@ -18,11 +16,9 @@ import (
 func newTestRaft(t *testing.T, core AppCore, bootstrap bool) *Raft {
 	t.Helper()
 
-	raftStore, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(raftStore.Close)
+	stores := testStores(t)
 
-	r := NewRaft(t.TempDir(), "node_1", "Core", "s1", "r1", core, &nopTransport{}, raftStore, false, 5*time.Second, 30*time.Second)
+	r := NewRaft(t.TempDir(), "node_1", "Core", "s1", "r1", core, &nopTransport{}, stores.replica(t, "r1"), false, 5*time.Second, 30*time.Second, Timeouts{})
 	t.Cleanup(func() { _ = r.Close() })
 
 	if bootstrap {

@@ -11,7 +11,6 @@ import (
 	"github.com/evrblk/monstera/internal/raft"
 	"github.com/evrblk/monstera/internal/replication"
 	"github.com/evrblk/monstera/internal/replication/replicationpb"
-	"github.com/evrblk/monstera/store"
 )
 
 // recordingCore records the log index of every Update it receives.
@@ -92,14 +91,8 @@ func TestApplyAppliedIndexDoesNotFilterFrameworkCommands(t *testing.T) {
 // newReplica reads the core's applied index before the Raft instance exists,
 // and refuses an index that cannot be trusted.
 func TestNewReplicaAppliedIndexValidation(t *testing.T) {
-	newStore := func(t *testing.T) *store.BadgerStore {
-		s, err := store.NewBadgerInMemoryStore()
-		require.NoError(t, err)
-		t.Cleanup(s.Close)
-		return s
-	}
 	create := func(t *testing.T, core ApplicationCore, restoreOnStart bool) error {
-		_, err := newReplica(t.TempDir(), "app", "s1", "r1", "n1", core, nil, newStore(t), restoreOnStart, 0, 0,
+		_, err := newReplica(t.TempDir(), "app", "s1", "r1", "n1", core, nil, newTestReplicaStore(t, "r1"), restoreOnStart, 0, 0, raft.Timeouts{},
 			CoreLogPolicy{}, nil, nil, "Core", &cluster.Shard{Id: "s1"}, nil)
 		return err
 	}
@@ -131,11 +124,7 @@ func cutoffCommand(t *testing.T, parentShardId string) []byte {
 // over a core that reports the given applied index.
 func frozenAdapter(t *testing.T, core ApplicationCore, appliedFloor, cutoff uint64) (*appCoreAdapter, *raft.CutoffMarker) {
 	t.Helper()
-	s, err := store.NewBadgerInMemoryStore()
-	require.NoError(t, err)
-	t.Cleanup(s.Close)
-
-	marker := raft.NewCutoffMarker(s, "p_r1")
+	marker := raft.NewCutoffMarker(newTestReplicaStore(t, "p_r1"))
 	require.NoError(t, marker.Set(cutoff))
 	a := &appCoreAdapter{
 		core:         core,
